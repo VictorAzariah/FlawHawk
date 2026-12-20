@@ -326,7 +326,7 @@ def _build_schema_statements(is_postgres: bool) -> List[str]:
             name TEXT NOT NULL,
             module TEXT NOT NULL,
             interval_minutes INTEGER NOT NULL DEFAULT 1440,
-            risk_level TEXT NOT NULL DEFAULT 'low',
+            risk_level TEXT NOT NULL DEFAULT 'medium',
             config_json TEXT NOT NULL DEFAULT '{}',
             enabled INTEGER NOT NULL DEFAULT 1,
             last_run_at TEXT DEFAULT '',
@@ -425,12 +425,12 @@ class Database:
         if not self.is_postgres:
             return
         pg_migrations = [
-            ("tasks", "risk_level", "TEXT NOT NULL DEFAULT 'low'"),
+            ("tasks", "risk_level", "TEXT NOT NULL DEFAULT 'medium'"),
             ("tasks", "module", "TEXT DEFAULT ''"),
             ("tasks", "pid", "INTEGER"),
             ("tasks", "memory_mb", "REAL DEFAULT 0.0"),
             ("tasks", "cpu_percent", "REAL DEFAULT 0.0"),
-            ("assessment_runs", "risk_level", "TEXT NOT NULL DEFAULT 'low'"),
+            ("assessment_runs", "risk_level", "TEXT NOT NULL DEFAULT 'medium'"),
             ("findings", "likelihood", "TEXT DEFAULT 'medium'"),
             ("findings", "reproduction_summary", "TEXT DEFAULT ''"),
             ("findings", "evidence_source_type", "TEXT NOT NULL DEFAULT 'scanner_detected'"),
@@ -447,12 +447,12 @@ class Database:
         # Safe additive migrations for pre-existing FlawHawk/legacy databases
         migrations = [
             ("tasks", "checkpoint_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("tasks", "risk_level", "TEXT NOT NULL DEFAULT 'low'"),
+            ("tasks", "risk_level", "TEXT NOT NULL DEFAULT 'medium'"),
             ("tasks", "module", "TEXT DEFAULT ''"),
             ("tasks", "pid", "INTEGER"),
             ("tasks", "memory_mb", "REAL DEFAULT 0.0"),
             ("tasks", "cpu_percent", "REAL DEFAULT 0.0"),
-            ("assessment_runs", "risk_level", "TEXT NOT NULL DEFAULT 'low'"),
+            ("assessment_runs", "risk_level", "TEXT NOT NULL DEFAULT 'medium'"),
             ("findings", "technical_impact", "TEXT DEFAULT ''"),
             ("findings", "owasp_category", "TEXT DEFAULT ''"),
             ("findings", "raw_output", "TEXT DEFAULT ''"),
@@ -775,7 +775,7 @@ class Database:
         name: str,
         module: str,
         interval_minutes: int = 1440,
-        risk_level: str = "low",
+        risk_level: str = "medium",
         config: Optional[Dict[str, Any]] = None,
         enabled: bool = True,
     ) -> Dict[str, Any]:
@@ -798,7 +798,7 @@ class Database:
                     name.strip(),
                     module.strip(),
                     max(5, int(interval_minutes)),
-                    risk_level or "low",
+                    risk_level or "medium",
                     json.dumps(config or {}),
                     1 if enabled else 0,
                     next_dt,

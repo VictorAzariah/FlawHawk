@@ -67,7 +67,7 @@ export function NetworkAssessmentPage({
   const [netPorts, setNetPorts] = useState('21,22,23,25,80,110,111,139,143,161,389,443,445,636,1433,1883,2049,2375,3306,3389,5432,5900,5985,6379,8080,8443,9200,11211,27017')
   const [snmpComm, setSnmpComm] = useState('')
   const [selectedChecks, setSelectedChecks] = useState<string[]>(SERVICE_CHECKS.map((c) => c.id))
-  const [riskLevel, setRiskLevel] = useState<RiskLevel>('low')
+  const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
 
   // Import Nmap / Nessus

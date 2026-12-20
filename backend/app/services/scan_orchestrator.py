@@ -120,7 +120,7 @@ class ScanOrchestrator:
         ports: Optional[List[int]] = None,
         udp_ports: Optional[List[int]] = None,
         timeout_sec: float = 1800.0,
-        risk_level: str = "low",
+        risk_level: str = "medium",
     ) -> Optional[tuple[ExecutionResult, List[NmapHostResult]]]:
         """Run Nmap locally or offload to Docker worker-network via Celery when running distributed."""
         prof = get_risk_profile(risk_level)
@@ -183,7 +183,7 @@ class ScanOrchestrator:
         self.scope_engine.get_scope(pid)
         return pid
 
-    def _create_run(self, project_id: str, mode: str, targets_count: int, summary: str, risk_level: str = "low") -> str:
+    def _create_run(self, project_id: str, mode: str, targets_count: int, summary: str, risk_level: str = "medium") -> str:
         pid = self._require_valid_project(project_id)
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         with self.db.connection() as conn:
@@ -192,7 +192,7 @@ class ScanOrchestrator:
                 INSERT INTO assessment_runs (id, project_id, mode, summary, status, targets_count, findings_count, risk_level, started_at)
                 VALUES (?, ?, ?, ?, 'running', ?, 0, ?, ?)
                 """,
-                (run_id, pid, mode, summary, targets_count, risk_level or "low", utcnow_iso()),
+                (run_id, pid, mode, summary, targets_count, risk_level or "medium", utcnow_iso()),
             )
         return run_id
 
@@ -396,7 +396,7 @@ class ScanOrchestrator:
         custom_wordlist: Optional[str] = None,
         proxy_url: str = "",
         parent_asset_id: Optional[str] = None,
-        risk_level: str = "low",
+        risk_level: str = "medium",
         run_js_analysis: bool = True,
         run_sqli_check: bool = False,
         sqli_engine: str = "auto",

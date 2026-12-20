@@ -410,7 +410,7 @@ async def api_list_risk_profiles() -> Dict[str, Any]:
 
 
 @router.get("/risk-profiles/{module}")
-async def api_get_risk_module_plan(module: str, risk_level: str = "low") -> Dict[str, Any]:
+async def api_get_risk_module_plan(module: str, risk_level: str = "medium") -> Dict[str, Any]:
     return summarize_risk_plan(module, risk_level)
 
 

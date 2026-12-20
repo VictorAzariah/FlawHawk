@@ -32,7 +32,11 @@ def test_nmap_command_builders_and_xml_parser():
 
     svc_cmd = build_service_enum_command("nmap", "127.0.0.1", [80, 443])
     assert "-sV" in svc_cmd and "-sC" in svc_cmd
-    assert "not (brute or exploit or dos or intrusive)" in " ".join(svc_cmd)
+    assert "default,safe,vuln and not (dos or exploit or brute or intrusive)" in " ".join(svc_cmd)
+    assert "-T3" in svc_cmd and "--max-rate" in svc_cmd and "25" in svc_cmd
+
+    svc_low = build_service_enum_command("nmap", "127.0.0.1", [80, 443], risk_level="low")
+    assert "not (brute or exploit or dos or intrusive)" in " ".join(svc_low)
 
     with pytest.raises(UnsafeArgumentError):
         validate_nmap_args(["nmap", "--script", "exploit", "127.0.0.1"])
@@ -62,10 +66,16 @@ def test_nmap_command_builders_and_xml_parser():
 
 
 def test_nuclei_safe_tags_and_jsonl_parser():
-    cmd = build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080", rate_limit_rps=1.0)
-    assert "-tags" in cmd
-    assert "-etags" in cmd
-    assert "-rl" in cmd and "1" in cmd
+    cmd_default = build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080")
+    assert "-tags" not in cmd_default
+    assert "-etags" in cmd_default
+    assert "dos,exploit,bruteforce,brute-force,fuzz" in cmd_default
+    assert "-rl" in cmd_default and "3" in cmd_default
+
+    cmd_low = build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080", rate_limit_rps=1.0, risk_level="low")
+    assert "-tags" in cmd_low
+    assert "-etags" in cmd_low
+    assert "-rl" in cmd_low and "1" in cmd_low
 
     with pytest.raises(UnsafeArgumentError):
         build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080", tags=["exploit"])

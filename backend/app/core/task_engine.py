@@ -114,7 +114,7 @@ class TaskEngine:
         parent_task_id: Optional[str] = None,
         scan_config: Optional[Dict[str, Any]] = None,
         phase: str = "queued",
-        risk_level: str = "low",
+        risk_level: str = "medium",
         module: str = "",
     ) -> str:
         task_id = f"task-{uuid.uuid4().hex[:12]}"
@@ -142,7 +142,7 @@ class TaskEngine:
                     status,
                     json.dumps(scan_config or {}),
                     log_path,
-                    risk_level or "low",
+                    risk_level or "medium",
                     module or mode,
                     now,
                 ),
@@ -161,7 +161,7 @@ class TaskEngine:
         runner: TaskRunnerFn,
         parent_task_id: Optional[str] = None,
         scan_config: Optional[Dict[str, Any]] = None,
-        risk_level: str = "low",
+        risk_level: str = "medium",
         module: str = "",
     ) -> str:
         self.emergency_stopped = False

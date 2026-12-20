@@ -129,7 +129,7 @@ def build_tcp_profile_command(
     max_retries: int = 2,
     use_syn: Optional[bool] = None,
     extra_safe_args: Optional[List[str]] = None,
-    risk_level: str = "low",
+    risk_level: str = "medium",
 ) -> List[str]:
     """
     Build conservative Nmap TCP enumeration command:
@@ -235,7 +235,7 @@ def build_service_enum_command(
     *,
     rate_pps: Optional[float] = None,
     scripts: Optional[List[str]] = None,
-    risk_level: str = "low",
+    risk_level: str = "medium",
 ) -> List[str]:
     from app.core.risk_profiles import get_risk_profile
 

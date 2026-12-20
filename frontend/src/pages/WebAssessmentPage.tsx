@@ -33,7 +33,7 @@ export function WebAssessmentPage({
   const [runJsAnalysis, setRunJsAnalysis] = useState(true)
   const [runSqliCheck, setRunSqliCheck] = useState(false)
   const [sqliEngine, setSqliEngine] = useState<'auto' | 'sqlmap' | 'ghauri'>('auto')
-  const [riskLevel, setRiskLevel] = useState<RiskLevel>('low')
+  const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
   const [customToolArgs, setCustomToolArgs] = useState<Record<string, string>>({})
 

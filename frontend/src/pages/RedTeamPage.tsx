@@ -28,7 +28,7 @@ export function RedTeamPage({
   const [subDomain, setSubDomain] = useState('')
   const [subActiveWl, setSubActiveWl] = useState(false)
   const [subApproval, setSubApproval] = useState(false)
-  const [riskLevel, setRiskLevel] = useState<RiskLevel>('low')
+  const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
 
   // Optional BloodHound AD recon & import

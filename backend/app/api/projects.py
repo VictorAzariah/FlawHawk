@@ -375,7 +375,7 @@ async def api_run_schedule_now(schedule_id: str, request: Request) -> Dict[str, 
         raise HTTPException(status_code=404, detail="Schedule not found")
     cfg = dict(sched.get("config") or {})
     cfg.setdefault("project_id", sched["project_id"])
-    cfg.setdefault("risk_level", sched.get("risk_level") or "low")
+    cfg.setdefault("risk_level", sched.get("risk_level") or "medium")
     mod = sched["module"]
     try:
         if mod == "mode1_ip":

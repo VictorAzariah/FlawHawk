@@ -103,7 +103,7 @@ class Mode1ScanRequest(BaseModel):
     run_nuclei: bool = True
     run_katana: bool = True
     run_wapiti: bool = False
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
     custom_wordlist: Optional[str] = None
     custom_nmap_flags: List[str] = Field(default_factory=list)
@@ -123,7 +123,7 @@ class Mode2ScanRequest(BaseModel):
     run_katana: bool = True
     run_wapiti: bool = False
     repeat_full_port_scan: bool = False
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
     custom_wordlist: Optional[str] = None
     specific_cve: str = ""
@@ -147,7 +147,7 @@ class Mode3ScanRequest(BaseModel):
     run_js_analysis: bool = True
     run_sqli_check: bool = False
     sqli_engine: Literal["auto", "sqlmap", "ghauri"] = "auto"
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
     burp_proxy_url: str = ""
     dir_tool_preference: Literal["auto", "builtin", "pathplunderer", "gobuster", "feroxbuster"] = "auto"
@@ -169,7 +169,7 @@ class ApiAssessmentRequest(BaseModel):
     run_pynt: bool = True
     run_sqli_check: bool = False
     sqli_engine: Literal["auto", "sqlmap", "ghauri"] = "auto"
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
     custom_wordlist: Optional[str] = None
     custom_tool_args: Dict[str, str] = Field(default_factory=dict)
@@ -190,7 +190,7 @@ class ScheduleCreateRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     module: Literal["mode1_ip", "mode3_web", "network_audit", "api_assessment", "redteam", "cloud"] = "mode3_web"
     interval_minutes: int = Field(default=1440, ge=15, le=43200)
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     config: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -258,7 +258,7 @@ class NetworkAuditRequest(BaseModel):
     ports: List[int] = Field(default_factory=lambda: [21, 22, 25, 53, 80, 111, 139, 161, 389, 443, 445, 636, 2049, 8080, 8443])
     explicit_snmp_communities: List[str] = Field(default_factory=list)
     checks: List[str] = Field(default_factory=lambda: ["ssh", "smb", "netbios", "ldap", "kerberos", "snmp", "ftp", "ftps", "nfs", "rpc", "rdp", "winrm", "telnet", "vnc", "databases", "oracle", "messaging", "infra_apis", "tls", "dns", "tftp", "vpn", "http_methods"])
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
     specific_cve: str = ""
     custom_tool_args: Dict[str, str] = Field(default_factory=dict)
@@ -282,7 +282,7 @@ class ImportScanLaunchRequest(BaseModel):
     run_nuclei: bool = True
     run_katana: bool = True
     run_wapiti: bool = False
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
     specific_cve: str = ""
     custom_wordlist: Optional[str] = None
@@ -344,7 +344,7 @@ class CloudScanRequest(BaseModel):
     prowler_gcp_project: str = ""
     approve_live_cloud_prowler: bool = False
     notify_email: str = ""
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
 
 
@@ -360,7 +360,7 @@ class RedTeamReconRequest(BaseModel):
     approve_active_recon: bool = False
     run_network_audit: bool = False
     run_web_assessment: bool = False
-    risk_level: RiskLevel = "low"
+    risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
 
 

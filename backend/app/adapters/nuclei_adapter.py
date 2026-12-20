@@ -70,7 +70,7 @@ def build_safe_nuclei_command(
     rate_limit_rps: Optional[float] = None,
     concurrency: Optional[int] = None,
     tags: Optional[List[str]] = None,
-    risk_level: str = "low",
+    risk_level: str = "medium",
     extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     """
@@ -205,7 +205,7 @@ class NucleiAdapter:
         target_url: str,
         *,
         rate_limit_rps: Optional[float] = None,
-        risk_level: str = "low",
+        risk_level: str = "medium",
         timeout_sec: float = 300.0,
         extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[NucleiFindingRecord]]:

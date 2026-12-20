@@ -28,7 +28,7 @@ export function CloudAssessmentPage({
   const [prowlerAwsProfile, setProwlerAwsProfile] = useState('')
   const [prowlerGcpProject, setProwlerGcpProject] = useState('')
   const [approveLiveProwler, setApproveLiveProwler] = useState(false)
-  const [riskLevel, setRiskLevel] = useState<RiskLevel>('low')
+  const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
   const [err, setErr] = useState('')
 

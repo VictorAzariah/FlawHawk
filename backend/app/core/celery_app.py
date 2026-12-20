@@ -75,7 +75,7 @@ def celery_nmap_scan(
     rate_pps: float = 10.0,
     ports: list[int] | None = None,
     udp_ports: list[int] | None = None,
-    risk_level: str = "low",
+    risk_level: str = "medium",
 ) -> Dict[str, Any]:
     from app.adapters.nmap_adapter import (
         NmapAdapter,
@@ -220,7 +220,7 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
                 None,
                 target,
                 rate_limit_rps=float(kw.get("rate_limit_rps", 1.0)),
-                risk_level=str(kw.get("risk_level", "low")),
+                risk_level=str(kw.get("risk_level", "medium")),
                 extra_args=kw.get("extra_args"),
             )
         )

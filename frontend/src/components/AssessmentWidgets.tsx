@@ -186,7 +186,7 @@ export function RiskSelectorPanel({
 
   const btns: Array<{ id: RiskLevel; label: string; tone: string }> = [
     { id: 'low', label: 'LOW (Conservative)', tone: 'border-emerald-600/60 bg-emerald-950/35 text-emerald-300' },
-    { id: 'medium', label: 'MEDIUM (Comprehensive)', tone: 'border-cyan-600/60 bg-cyan-950/40 text-cyan-300' },
+    { id: 'medium', label: 'MEDIUM (Comprehensive — Default)', tone: 'border-cyan-600/60 bg-cyan-950/40 text-cyan-300' },
     { id: 'high', label: 'HIGH (Intensive)', tone: 'border-amber-600/70 bg-amber-950/40 text-amber-300' },
   ]
 

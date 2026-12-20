@@ -29,7 +29,7 @@ export function ApiAssessmentPage({
   const [sqliEngine, setSqliEngine] = useState<'auto' | 'sqlmap' | 'ghauri'>('auto')
   const [customWordlist, setCustomWordlist] = useState('')
   const [customToolArgs, setCustomToolArgs] = useState<Record<string, string>>({})
-  const [riskLevel, setRiskLevel] = useState<RiskLevel>('low')
+  const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
   const [history, setHistory] = useState<ApiAssessmentRecord[]>([])
   const [err, setErr] = useState('')

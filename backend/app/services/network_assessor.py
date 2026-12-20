@@ -119,7 +119,7 @@ class NetworkAssessor:
         service_map: Optional[Dict[int, str]] = None,
         explicit_snmp_communities: Optional[List[str]] = None,
         checks: Optional[List[str]] = None,
-        risk_level: str = "low",
+        risk_level: str = "medium",
     ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         active_checks = set(
@@ -136,7 +136,7 @@ class NetworkAssessor:
             5060, 5432, 5672, 5900, 5985, 6379, 8080, 8443, 9200, 11211, 27017,
         ]
         svc_hints = {k: (v or "").lower() for k, v in (service_map or {}).items()}
-        risk_norm = (risk_level or "low").lower().strip()
+        risk_norm = (risk_level or "medium").lower().strip()
 
         ssh_audit_bin = _find(["ssh-audit"])
         sslscan_bin = _find(["sslscan"])

@@ -282,7 +282,7 @@ export function SettingsPage() {
                   name: schedName.trim(),
                   module: schedModule,
                   interval_minutes: schedInterval,
-                  risk_level: 'low',
+                  risk_level: 'medium',
                   config: cfg,
                 })
                 setSchedName('')

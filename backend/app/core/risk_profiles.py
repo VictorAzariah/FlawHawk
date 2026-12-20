@@ -139,14 +139,14 @@ RISK_PROFILES: Dict[RiskLevel, RiskExecutionProfile] = {
 }
 
 
-def get_risk_profile(level: str = "low") -> RiskExecutionProfile:
-    norm = (level or "low").lower().strip()
+def get_risk_profile(level: str = "medium") -> RiskExecutionProfile:
+    norm = (level or "medium").lower().strip()
     if norm not in RISK_PROFILES:
-        return RISK_PROFILES["low"]
+        return RISK_PROFILES["medium"]
     return RISK_PROFILES[norm]  # type: ignore[index]
 
 
-def validate_risk_request(level: str = "low", approve_high_risk_intrusive: bool = False) -> RiskExecutionProfile:
+def validate_risk_request(level: str = "medium", approve_high_risk_intrusive: bool = False) -> RiskExecutionProfile:
     prof = get_risk_profile(level)
     if prof.requires_explicit_confirmation and not approve_high_risk_intrusive:
         raise ValueError(
@@ -158,7 +158,7 @@ def validate_risk_request(level: str = "low", approve_high_risk_intrusive: bool 
 
 def summarize_risk_plan(
     module: str,
-    level: str = "low",
+    level: str = "medium",
     *,
     approve_high_risk_intrusive: bool = False,
 ) -> Dict[str, Any]:
