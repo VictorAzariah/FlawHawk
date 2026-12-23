@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import os
 import re
 import shutil
@@ -80,6 +82,7 @@ def _parse_host_lines(
     domain: str,
     *,
     allow_amass_graph: bool = False,
+    allow_wildcard_strip: bool = False,
 ) -> List[str]:
     hosts: Set[str] = set()
     for line in (out or "").splitlines():
@@ -87,7 +90,7 @@ def _parse_host_lines(
         if not raw:
             continue
         token = raw.split()[0] if (allow_amass_graph and " " in raw) else raw
-        outcome = validate_and_normalize_domain(token)
+        outcome = validate_and_normalize_domain(token, allow_leading_wildcard_strip=allow_wildcard_strip)
         if outcome.is_valid and is_in_scope(outcome.normalized, domain):
             hosts.add(outcome.normalized)
     return sorted(hosts)
@@ -147,6 +150,194 @@ def fetch_findomain(domain: str, logger: Optional[DiagnosticLogger] = None) -> L
     hosts = _parse_host_lines(out, domain)
     print(COLORS.Fore.CYAN + f"    [findomain] {len(hosts)} subdomains")
     return hosts
+
+
+def fetch_chaos_cli(
+    domain: str,
+    api_key: str = "",
+    logger: Optional[DiagnosticLogger] = None,
+) -> List[str]:
+    """Run ProjectDiscovery chaos-client passively using PDCP_API_KEY env."""
+    binary = find_executable(["chaos", "chaos-client"])
+    if not binary:
+        return []
+    token = (api_key or os.getenv("CHAOS_API_KEY", "") or os.getenv("PDCP_API_KEY", "")).strip()
+    if not token:
+        return []
+    sub_env = dict(os.environ)
+    sub_env["PDCP_API_KEY"] = token
+    res = run_subprocess_detailed([binary, "-d", domain, "-silent"], timeout=60, logger=logger, env=sub_env)
+    return _parse_host_lines(res.stdout, domain)
+
+
+def fetch_github_subdomains(
+    domain: str,
+    github_token: str = "",
+    logger: Optional[DiagnosticLogger] = None,
+) -> List[str]:
+    """Run gwen001/github-subdomains passively using GITHUB_TOKEN env (no secret in argv)."""
+    binary = find_executable(["github-subdomains"])
+    if not binary:
+        return []
+    token = (github_token or os.getenv("GITHUB_TOKEN", "")).strip()
+    if not token:
+        return []
+    sub_env = dict(os.environ)
+    sub_env["GITHUB_TOKEN"] = token
+    with tempfile.TemporaryDirectory(prefix="eg_ghsubs_") as tmpdir:
+        out_file = os.path.join(tmpdir, "gh_subs.txt")
+        res = run_subprocess_detailed(
+            [binary, "-d", domain, "-raw", "-k", "-o", out_file],
+            timeout=90,
+            logger=logger,
+            env=sub_env,
+        )
+        raw = res.stdout or ""
+        if os.path.isfile(out_file):
+            try:
+                with open(out_file, "r", encoding="utf-8", errors="ignore") as fh:
+                    raw = fh.read() + "\n" + raw
+            except Exception:
+                pass
+    return _parse_host_lines(raw, domain)
+
+
+def fetch_gitlab_subdomains(
+    domain: str,
+    gitlab_token: str = "",
+    logger: Optional[DiagnosticLogger] = None,
+) -> List[str]:
+    """Run gwen001/gitlab-subdomains passively (requires GITLAB_TOKEN)."""
+    binary = find_executable(["gitlab-subdomains"])
+    if not binary:
+        return []
+    token = (gitlab_token or os.getenv("GITLAB_TOKEN", "")).strip()
+    if not token:
+        return []
+    res = run_subprocess_detailed([binary, "-d", domain, "-t", token], timeout=90, logger=logger)
+    return _parse_host_lines(res.stdout, domain)
+
+
+def fetch_sublist3r(domain: str, logger: Optional[DiagnosticLogger] = None) -> List[str]:
+    """Run Sublist3r passive OSINT subdomain discovery."""
+    binary = find_executable(["sublist3r", "sublist3r.py"])
+    if not binary:
+        return []
+    with tempfile.TemporaryDirectory(prefix="eg_subl3r_") as tmpdir:
+        out_file = os.path.join(tmpdir, "sublist3r.txt")
+        res = run_subprocess_detailed([binary, "-d", domain, "-o", out_file], timeout=90, logger=logger)
+        raw = res.stdout or ""
+        if os.path.isfile(out_file):
+            try:
+                with open(out_file, "r", encoding="utf-8", errors="ignore") as fh:
+                    raw = fh.read() + "\n" + raw
+            except Exception:
+                pass
+    return _parse_host_lines(raw, domain)
+
+
+def fetch_tlsx_san(domain: str, logger: Optional[DiagnosticLogger] = None) -> List[str]:
+    """Run ProjectDiscovery tlsx to collect SAN and CN hostnames from TLS certificates."""
+    binary = find_executable(["tlsx"])
+    if not binary:
+        return []
+    res = run_subprocess_detailed([binary, "-u", domain, "-san", "-cn", "-silent"], timeout=45, logger=logger)
+    return _parse_host_lines(res.stdout, domain, allow_wildcard_strip=True)
+
+
+def fetch_cero(domain: str, logger: Optional[DiagnosticLogger] = None) -> List[str]:
+    """Run glebarez/cero to scrape domain names from TLS certificates."""
+    binary = find_executable(["cero"])
+    if not binary:
+        return []
+    res = run_subprocess_detailed([binary, "-d", domain], timeout=45, logger=logger)
+    return _parse_host_lines(res.stdout, domain, allow_wildcard_strip=True)
+
+
+def fetch_uncover(domain: str, logger: Optional[DiagnosticLogger] = None) -> List[str]:
+    """Run ProjectDiscovery uncover for passive multi-engine host discovery."""
+    binary = find_executable(["uncover"])
+    if not binary:
+        return []
+    res = run_subprocess_detailed([binary, "-q", domain, "-silent"], timeout=60, logger=logger)
+    candidates: List[str] = []
+    for line in (res.stdout or "").splitlines():
+        token = line.strip().split(":", 1)[0]
+        if token:
+            candidates.append(token)
+    return _parse_host_lines("\n".join(candidates), domain)
+
+
+def fetch_dnsrecon(domain: str, logger: Optional[DiagnosticLogger] = None) -> List[str]:
+    """Run DNSRecon standard enumeration and parse JSON records into in-scope hostnames."""
+    binary = find_executable(["dnsrecon", "dnsrecon.py"])
+    if not binary:
+        return []
+    candidates: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="eg_dnsrecon_") as tmpdir:
+        out_file = os.path.join(tmpdir, "dnsrecon.json")
+        res = run_subprocess_detailed([binary, "-d", domain, "-t", "std", "-j", out_file], timeout=90, logger=logger)
+        if os.path.isfile(out_file):
+            try:
+                data = json.loads(open(out_file, "r", encoding="utf-8", errors="ignore").read())
+                if isinstance(data, list):
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        for key in ("name", "target", "exchange", "mname"):
+                            val = str(item.get(key) or "").strip()
+                            if val:
+                                candidates.append(val)
+            except Exception:
+                pass
+        if not candidates and res.stdout:
+            candidates.extend(res.stdout.splitlines())
+    return _parse_host_lines("\n".join(candidates), domain)
+
+
+def fetch_asnmap_cidrs(
+    domain: str,
+    *,
+    company: str = "",
+    logger: Optional[DiagnosticLogger] = None,
+) -> List[str]:
+    """Run ProjectDiscovery asnmap to passively map domain/org to CIDR ranges."""
+    binary = find_executable(["asnmap"])
+    if not binary:
+        return []
+    cmd = [binary, "-org", company, "-silent"] if company else [binary, "-d", domain, "-silent"]
+    res = run_subprocess_detailed(cmd, timeout=45, logger=logger)
+    cidrs: Set[str] = set()
+    for line in (res.stdout or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            net = ipaddress.ip_network(s, strict=False)
+            cidrs.add(str(net))
+        except ValueError:
+            continue
+    return sorted(cidrs)
+
+
+def fetch_urlfinder_detailed(
+    domain: str,
+    *,
+    timeout: int = 90,
+    logger: Optional[DiagnosticLogger] = None,
+) -> SourceFetchResult:
+    """Run ProjectDiscovery urlfinder for passive archive URL discovery."""
+    binary = find_executable(["urlfinder"])
+    if not binary:
+        return SourceFetchResult("urlfinder", False, items=[], error="urlfinder not installed", missing_tool=True)
+    res = run_subprocess_detailed([binary, "-d", domain, "-silent"], timeout=timeout, logger=logger)
+    if res.timed_out:
+        return SourceFetchResult("urlfinder", False, items=[], error=res.error or f"urlfinder timed out after {timeout}s", timed_out=True)
+    urls = _extract_and_validate_urls(res.stdout.splitlines(), scope_domain=domain)
+    if res.returncode != 0 and not urls:
+        err = (res.stderr or res.error or f"exit {res.returncode}").strip()[:180]
+        return SourceFetchResult("urlfinder", False, items=[], error=err)
+    return SourceFetchResult("urlfinder", True, items=urls)
 
 
 def fetch_waybackurls_detailed(

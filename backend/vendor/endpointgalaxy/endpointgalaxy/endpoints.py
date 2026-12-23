@@ -18,6 +18,7 @@ from .cli_tools import (
     fetch_gospider,
     fetch_hakrawler_detailed,
     fetch_katana,
+    fetch_urlfinder_detailed,
     fetch_waybackurls_detailed,
 )
 from .config import (
@@ -739,7 +740,7 @@ class EndpointAggregator:
         return findings
 
     def build_summary_stats(self, sensitive_findings: Optional[Sequence[SensitiveFinding]] = None) -> Dict[str, int]:
-        historical_sources = {"wayback_cdx", "waybackurls", "gau", "CommonCrawl"}
+        historical_sources = {"wayback_cdx", "waybackurls", "gau", "urlfinder", "CommonCrawl"}
         all_recs = list(self.records.values())
         live_ok = sum(1 for r in all_recs if r.http_status is not None and 200 <= r.http_status < 400)
         resp_403 = sum(1 for r in all_recs if r.http_status == 403)
@@ -818,6 +819,7 @@ def collect_for_subdomain(
         for fn in (
             lambda: fetch_waybackurls_detailed(sub, logger=logger),
             lambda: fetch_gau_detailed(sub, logger=logger),
+            lambda: fetch_urlfinder_detailed(sub, logger=logger),
         ):
             try:
                 res = fn()

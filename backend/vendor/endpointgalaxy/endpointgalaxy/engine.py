@@ -15,9 +15,18 @@ from .cli_tools import (
     amass_enum_for_asn,
     fetch_amass_active,
     fetch_amass_passive,
+    fetch_asnmap_cidrs,
     fetch_assetfinder,
+    fetch_cero,
+    fetch_chaos_cli,
+    fetch_dnsrecon,
     fetch_findomain,
+    fetch_github_subdomains,
+    fetch_gitlab_subdomains,
     fetch_subfinder,
+    fetch_sublist3r,
+    fetch_tlsx_san,
+    fetch_uncover,
     get_asns_from_ips,
     resolve_host_to_ips,
 )
@@ -50,18 +59,26 @@ from .endpoints import (
 from .models import (
     DnsStatus,
     DomainRecord,
+    EndpointRecord,
+    ExtractedFilePathFinding,
+    JsSecretFinding,
     RejectedCandidate,
     ScopeType,
     SensitiveFinding,
     TakeoverFinding,
     ValidationCategory,
 )
+from .crawler import crawl_live_host
+from .dir_scan import run_dir_scan
+from .js_secrets import scan_js_secrets, scan_potential_files
 from .preflight import print_preflight_summary, run_preflight
-from .reporting import print_segmented_cli_report, write_all_reports
+from .recon import run_comprehensive_recon
+from .reporting import build_juicy_highlights, print_segmented_cli_report, write_all_reports
 from .takeover import scan_takeover_candidates
 from .tool_health import TOOL_SPECS, check_single_tool
 from .passive_sources import (
     fetch_alienvault_subdomains,
+    fetch_anubis_db,
     fetch_binaryedge,
     fetch_bufferover,
     fetch_censys_subdomains,
@@ -76,12 +93,14 @@ from .passive_sources import (
     fetch_shodan_subdomains,
     fetch_threatcrowd,
     fetch_threatminer,
+    fetch_urlscan_subdomains,
     fetch_virustotal,
+    fetch_wayback_subdomains,
     fetch_zoomeye,
 )
 from .state import ScanCheckpoint
 from .utils import COLORS, DiagnosticLogger, atomic_write_json, atomic_write_lines
-from .validation import classify_scope, extract_host, is_in_scope, validate_and_normalize_domain
+from .validation import classify_scope, extract_host, is_in_scope, normalize_url, validate_and_normalize_domain
 
 
 class DiscoveryCollector:
@@ -300,6 +319,14 @@ def run_subdomain_discovery(
                 collector.add_candidates("subfinder", fetch_subfinder(domain, logger=logger))
             if not getattr(args, "no_findomain", False):
                 collector.add_candidates("findomain", fetch_findomain(domain, logger=logger))
+            collector.add_candidates("chaos-cli", fetch_chaos_cli(domain, api_key=api_keys.get("chaos", ""), logger=logger))
+            collector.add_candidates("github-subdomains", fetch_github_subdomains(domain, github_token=api_keys.get("github", ""), logger=logger))
+            collector.add_candidates("gitlab-subdomains", fetch_gitlab_subdomains(domain, gitlab_token=api_keys.get("gitlab", ""), logger=logger))
+            collector.add_candidates("sublist3r", fetch_sublist3r(domain, logger=logger))
+            collector.add_candidates("tlsx", fetch_tlsx_san(domain, logger=logger))
+            collector.add_candidates("cero", fetch_cero(domain, logger=logger))
+            collector.add_candidates("uncover", fetch_uncover(domain, logger=logger))
+            collector.add_candidates("dnsrecon", fetch_dnsrecon(domain, logger=logger))
         else:
             print(COLORS.Fore.YELLOW + "    [CLI] skipped (--no-external-tools)")
         _sync_cp("phase1_cli")
@@ -335,6 +362,10 @@ def run_subdomain_discovery(
                 fetch_leakix(domain, api_keys.get("leakix"), timeout=max(timeout, 20.0), retries=retries, logger=logger, first_seen_out=first_seen_meta),
                 first_seen_map=first_seen_meta,
             )
+            collector.add_candidates("anubis-db", fetch_anubis_db(domain, timeout=max(timeout, 15.0), retries=min(retries, 1), logger=logger))
+            collector.add_candidates("urlscan-dns", fetch_urlscan_subdomains(domain, api_keys.get("urlscan"), timeout=max(timeout, 20.0), retries=min(retries, 1), logger=logger))
+            if not getattr(args, "no_wayback", False):
+                collector.add_candidates("wayback-dns", fetch_wayback_subdomains(domain, timeout=max(timeout, 20.0), retries=min(retries, 1), logger=logger))
         else:
             print(COLORS.Fore.YELLOW + "    [Passive APIs] skipped (--no-passive-apis)")
         _sync_cp("phase2_passive")
@@ -358,8 +389,20 @@ def run_subdomain_discovery(
             collector.add_candidates("fullhunt", fetch_fullhunt(domain, api_keys["fullhunt"], timeout=max(timeout, 20.0), retries=retries, logger=logger))
         if api_keys.get("binaryedge"):
             collector.add_candidates("binaryedge", fetch_binaryedge(domain, api_keys["binaryedge"], timeout=max(timeout, 20.0), retries=retries, logger=logger))
-        if api_keys.get("censys_id") and api_keys.get("censys_secret"):
-            collector.add_candidates("censys", fetch_censys_subdomains(domain, api_keys["censys_id"], api_keys["censys_secret"], timeout=max(timeout, 25.0), retries=retries, logger=logger))
+        if api_keys.get("censys_token") or (api_keys.get("censys_id") and api_keys.get("censys_secret")):
+            collector.add_candidates(
+                "censys",
+                fetch_censys_subdomains(
+                    domain,
+                    api_keys.get("censys_id", ""),
+                    api_keys.get("censys_secret", ""),
+                    api_token=api_keys.get("censys_token", ""),
+                    org_id=api_keys.get("censys_org_id", ""),
+                    timeout=max(timeout, 25.0),
+                    retries=retries,
+                    logger=logger,
+                ),
+            )
         if api_keys.get("chaos"):
             collector.add_candidates("chaos", fetch_chaos(domain, api_keys["chaos"], timeout=max(timeout, 20.0), retries=retries, logger=logger))
         if api_keys.get("zoomeye"):
@@ -395,10 +438,19 @@ def run_subdomain_discovery(
                     fetch_shodan_org(company, api_keys["shodan"], timeout=max(timeout, 25.0), retries=retries, logger=logger),
                     from_company_source=True,
                 )
-            if api_keys.get("censys_id") and api_keys.get("censys_secret"):
+            if api_keys.get("censys_token") or (api_keys.get("censys_id") and api_keys.get("censys_secret")):
                 collector.add_candidates(
                     "censys/org",
-                    fetch_censys_org(company, api_keys["censys_id"], api_keys["censys_secret"], timeout=max(timeout, 25.0), retries=retries, logger=logger),
+                    fetch_censys_org(
+                        company,
+                        api_keys.get("censys_id", ""),
+                        api_keys.get("censys_secret", ""),
+                        api_token=api_keys.get("censys_token", ""),
+                        org_id=api_keys.get("censys_org_id", ""),
+                        timeout=max(timeout, 25.0),
+                        retries=retries,
+                        logger=logger,
+                    ),
                     from_company_source=True,
                 )
         else:
@@ -451,6 +503,10 @@ def run_subdomain_discovery(
     else:
         print(COLORS.Fore.MAGENTA + "\n[Phase 6] ASN enrichment")
         if not getattr(args, "no_asn", False):
+            if not getattr(args, "no_external_tools", False):
+                asnmap_cidrs = fetch_asnmap_cidrs(domain, company=company, logger=logger)
+                if asnmap_cidrs:
+                    print(COLORS.Fore.CYAN + f"    [asnmap] {len(asnmap_cidrs)} CIDR range(s): {', '.join(asnmap_cidrs[:10])}")
             all_ips: Set[str] = set()
             for host in sorted(collector.records.keys()):
                 if is_in_scope(host, domain):
@@ -587,16 +643,51 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
             if disabled_msgs:
                 logger.warn(f"[!] Disabled invalid/rejected integrations for this scan: {', '.join(disabled_msgs)}")
 
-    if not getattr(args, "no_external_tools", False) and not getattr(args, "quiet", False):
-        available_tools = []
-        for spec in TOOL_SPECS:
-            from .utils import find_executable
-            if find_executable(spec.executables):
-                available_tools.append(spec.name)
-        if available_tools:
-            logger.info(f"[+] External tools available: {', '.join(available_tools)}", COLORS.Fore.CYAN)
+    available_tools: List[str] = []
+    missing_tools: List[str] = []
+    missing_details: List[Dict[str, str]] = []
+    from .utils import find_executable
+    for spec in TOOL_SPECS:
+        if find_executable(spec.executables):
+            available_tools.append(spec.name)
         else:
-            logger.warn("[!] No external recon binaries detected in PATH/managed tools dir; using built-in Python sources.")
+            missing_tools.append(spec.name)
+            missing_details.append({"name": spec.name, "description": spec.description})
+
+    _tool_groups = (
+        ("Subdomain / Passive", {"subfinder", "assetfinder", "findomain", "amass", "chaos", "github-subdomains", "gitlab-subdomains", "sublist3r", "tlsx", "cero", "uncover"}),
+        ("DNS / ASN / Recon", {"dnsx", "puredns", "shuffledns", "massdns", "dnsgen", "altdns", "asnmap", "dnsrecon", "theHarvester", "whois", "dig"}),
+        ("Archive / Crawling", {"gau", "urlfinder", "waybackurls", "hakrawler", "gospider", "katana"}),
+        ("Secrets / Scan / Git", {"trufflehog", "gitleaks", "gitdorker", "nmap", "pathplunderer", "dirb", "git"}),
+    )
+
+    if not getattr(args, "quiet", False):
+        if available_tools:
+            logger.info(
+                f"[+] External tools available ({len(available_tools)}): {', '.join(available_tools)}",
+                COLORS.Fore.CYAN,
+            )
+        else:
+            logger.warn("[WARNING] External tools available (0): none detected in PATH or managed tools dir.")
+        if missing_tools:
+            logger.warn(
+                f"[WARNING] External tools missing ({len(missing_tools)}/{len(TOOL_SPECS)}): {', '.join(missing_tools)}"
+            )
+            missing_set = set(missing_tools)
+            grouped_seen: Set[str] = set()
+            for grp_label, grp_names in _tool_groups:
+                grp_missing = sorted(missing_set & grp_names)
+                if grp_missing:
+                    grouped_seen.update(grp_missing)
+                    logger.warn(f"[WARNING]   - {grp_label:<20}: {', '.join(grp_missing)}")
+            ungrouped = sorted(missing_set - grouped_seen)
+            if ungrouped:
+                logger.warn(f"[WARNING]   - {'Other':<20}: {', '.join(ungrouped)}")
+        if getattr(args, "no_external_tools", False):
+            logger.warn("[WARNING] External CLI execution disabled (--no-external-tools); using built-in Python sources.")
+        elif missing_tools:
+            logger.warn("[WARNING] Affected phases will skip missing binaries or fall back to built-in Python modules.")
+            logger.info("    Tip: run '--check-tools' or '--update-tools' to audit/install optional tools.", COLORS.Fore.WHITE)
 
     active_keys = [k for k, v in api_keys.items() if v]
     if active_keys:
@@ -629,7 +720,7 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
             logger=logger,
         )
     else:
-        # Endpoints-only mode: run company discovery if --company is set so Wayback/archive covers verified company domains too
+        # Endpoints-only mode with --company: run company discovery + default active subdomain brute forcing + DNS verify
         if company:
             logger.info(f"\n[Company Domain Lookup] Discovering assets for '{company}'...", COLORS.Fore.MAGENTA)
             timeout_v = float(getattr(args, "timeout", 12.0) or 12.0)
@@ -642,6 +733,21 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
                 collector.add_candidates("shodan/org", fetch_shodan_org(company, api_keys["shodan"], timeout=max(timeout_v, 25.0), retries=retries_v, logger=logger), from_company_source=True)
             if api_keys.get("censys_id") and api_keys.get("censys_secret"):
                 collector.add_candidates("censys/org", fetch_censys_org(company, api_keys["censys_id"], api_keys["censys_secret"], timeout=max(timeout_v, 25.0), retries=retries_v, logger=logger), from_company_source=True)
+            if not getattr(args, "no_bruteforce", False):
+                wordlist = list(BUILTIN_WORDLIST)
+                wl_path = getattr(args, "wordlist", "")
+                if wl_path and os.path.isfile(wl_path):
+                    with open(wl_path, "r", encoding="utf-8", errors="ignore") as fh:
+                        wordlist = list(dict.fromkeys(wordlist + [line.strip() for line in fh if line.strip()]))
+                bf = bruteforce_subdomains(
+                    domain,
+                    wordlist,
+                    resolver=resolver,
+                    resolvers_list=custom_resolvers or None,
+                    allow_external_tools=not getattr(args, "no_external_tools", False),
+                    logger=logger,
+                )
+                collector.add_candidates("bruteforce", bf)
         classify_records_with_dns(collector, args, resolver, detector, logger=logger)
 
     # ── Subdomain Takeover Detection (non-destructive) ────────────────────────
@@ -668,6 +774,12 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
     excluded_endpoints: List[str] = []
     sensitive_out: List[str] = []
     sensitive_findings: List[SensitiveFinding] = []
+    js_secret_findings: List[JsSecretFinding] = []
+    file_path_findings: List[ExtractedFilePathFinding] = []
+    crawler_js_cache: Dict[str, Tuple[int, str, str]] = {}
+    crawler_text_cache: Dict[str, Tuple[int, str, str]] = {}
+    crawled_urls_all: Set[str] = set()
+    host_http_map: Dict[str, Tuple[Optional[int], str]] = {}
     alive_lines: List[str] = []
     alive_detailed_rows: List[Dict[str, Any]] = []
     domain_hosts_rows: List[Dict[str, Any]] = []
@@ -676,14 +788,31 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
     aggregator: Optional[EndpointAggregator] = None
     all_endpoints_path: Optional[Path] = None
 
+    # Default crawl targets (used by all modes: subdomains, endpoints, both)
+    company_assets_all = sorted(
+        r.domain for r in collector.records.values()
+        if r.scope == ScopeType.COMPANY_ASSET and r.category == ValidationCategory.VALID_RESOLVED
+    )
+    crawl_targets = sorted(
+        {domain}
+        | {
+            r.domain
+            for r in collector.records.values()
+            if r.category == ValidationCategory.VALID_RESOLVED
+            and is_in_scope(r.domain, domain)
+        }
+        | set(company_assets_all if not getattr(args, "strict_scope", False) else ())
+    )
+
     if not do_endpoints:
-        all_hosts = sorted(subdomains)
+        all_hosts = sorted(set(subdomains) | set(crawl_targets))
         if all_hosts and not getattr(args, "no_http_probe", False):
             try:
                 domain_results = asyncio.run(gather_domains_detailed(all_hosts, args.domain_concurrency, args.timeout))
             except Exception:
                 domain_results = []
             for host, code, p_status, p_err in sorted(domain_results or [], key=lambda x: x[0]):
+                host_http_map[host] = (code, p_status)
                 if host in collector.records:
                     collector.records[host].http_status = code
                     collector.records[host].compute_confidence()
@@ -698,10 +827,7 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
                     domain_hosts_rows.append({"host": h, "status_label": "NOT_TESTED", "http_status": None, "probe_status": "not_tested", "error": ""})
     else:
         logger.info("\n[Endpoint Collection Phase]", COLORS.Fore.MAGENTA)
-        company_assets = sorted(
-            r.domain for r in collector.records.values()
-            if r.scope == ScopeType.COMPANY_ASSET and r.category == ValidationCategory.VALID_RESOLVED
-        )
+        company_assets = company_assets_all
         aggregator = EndpointAggregator(
             domain,
             company_domains=company_assets,
@@ -719,9 +845,9 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
             }
             | set(company_assets if not getattr(args, "strict_scope", False) else ())
         )
+        crawl_targets = target_subs
 
         # Pre-check root HTTP status for resolved hosts so 403/404/timeout hosts still get archive coverage
-        host_http_map: Dict[str, Tuple[Optional[int], str]] = {}
         if not getattr(args, "no_http_probe", False):
             live_candidates = [
                 h for h in target_subs
@@ -774,6 +900,61 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
             except Exception as exc:
                 logger.error(f"    [!] error on {sub}: {exc}")
 
+    # Built-in PathPlunderer-style live page crawling in ALL modes by default (unless disabled)
+    if (
+        not getattr(args, "no_crawl", False)
+        and not getattr(args, "no_http_probe", False)
+        and not getattr(args, "offline", False)
+    ):
+        crawl_depth = int(getattr(args, "crawl_depth", 3) or 3)
+        crawl_max_pages = int(getattr(args, "crawl_max_pages", 120) or 120)
+        for sub in crawl_targets:
+            h_code, h_pstatus = host_http_map.get(sub, (None, "not_tested"))
+            if h_code is None or h_code >= 400 or h_pstatus in ("timeout", "tls_error", "connection_error"):
+                continue
+            if not getattr(args, "quiet", False):
+                logger.info(
+                    f"[*] Live-crawling right pages on {sub} (depth={crawl_depth}, max_pages={crawl_max_pages})...",
+                    COLORS.Fore.CYAN,
+                )
+            existing_seeds = (
+                [
+                    u for u, rec in aggregator.records.items()
+                    if rec.host == sub and not rec.is_js
+                ][:20]
+                if aggregator is not None
+                else []
+            )
+            try:
+                crawl_res = crawl_live_host(
+                    sub,
+                    scope_root=domain,
+                    seed_urls=existing_seeds,
+                    max_depth=crawl_depth,
+                    max_pages=crawl_max_pages,
+                    threads=min(10, max(2, args.threads)),
+                    timeout=min(float(args.timeout), 10.0),
+                    logger=logger,
+                )
+                if crawl_res.items:
+                    crawled_urls_all.update(crawl_res.items)
+                    if aggregator is not None:
+                        aggregator.record_source_result(crawl_res)
+                    tool_counts["live_crawler"] += len(crawl_res.items)
+                meta = crawl_res.metadata if isinstance(crawl_res.metadata, dict) else {}
+                for cu, ccode in (meta.get("http_statuses") or {}).items():
+                    if aggregator is not None and cu in aggregator.records:
+                        aggregator.records[cu].http_status = ccode
+                        aggregator.records[cu].probe_status = "tested"
+                for ju, jdata in (meta.get("fetched_js_bodies") or {}).items():
+                    crawler_js_cache[ju] = jdata
+                    crawler_text_cache.setdefault(ju, jdata)
+                for tu, tdata in (meta.get("fetched_text_bodies") or {}).items():
+                    crawler_text_cache[tu] = tdata
+            except Exception as exc:
+                logger.debug(f"[LiveCrawler] error crawling {sub}: {exc}")
+
+    if do_endpoints and aggregator is not None:
         in_scope_endpoints = aggregator.in_scope_urls()
         company_endpoints = aggregator.company_candidate_urls()
         excluded_endpoints = sorted(aggregator.out_of_scope)
@@ -882,20 +1063,152 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
 
         endpoint_stats = aggregator.build_summary_stats(sensitive_findings)
 
+    # Scan ALL potential readable files for secrets & leaked file paths in ALL modes by default
+    if (
+        not getattr(args, "no_js_secrets", False)
+        and not getattr(args, "no_http_probe", False)
+        and not getattr(args, "offline", False)
+    ):
+        combined_prefetched = dict(crawler_text_cache)
+        combined_prefetched.update(crawler_js_cache)
+        if aggregator is not None:
+            scan_records = list(aggregator.records.values())
+        else:
+            # In subdomains-only mode, build EndpointRecords directly from crawled URLs & live hosts
+            scan_records = [
+                EndpointRecord(
+                    url=u,
+                    host=extract_host(u),
+                    sources={"live_crawler"},
+                    scope_class="in_scope" if is_in_scope(extract_host(u), domain) else "company_candidate",
+                    is_js=u.lower().split("?", 1)[0].endswith((".js", ".mjs", ".cjs")),
+                )
+                for u in sorted(crawled_urls_all | set(combined_prefetched.keys()))
+            ]
+        if scan_records or combined_prefetched:
+            js_secret_findings, file_path_findings = scan_potential_files(
+                scan_records,
+                max_files=int(getattr(args, "js_max_files", 150) or 150),
+                threads=args.threads,
+                timeout=min(float(args.timeout), 10.0),
+                prefetched_bodies=combined_prefetched,
+                quiet=getattr(args, "quiet", False),
+                logger=logger,
+            )
+
+    # Comprehensive passive OSINT & active Nmap recon when --company or --mode both is enabled
+    recon_data: Dict[str, Any] = {}
+    if (args.mode == "both" or bool(company)) and not getattr(args, "no_recon", False):
+        resolved_host_ips: Dict[str, List[str]] = {
+            r.domain: list(r.resolved_ips)
+            for r in collector.records.values()
+            if r.category == ValidationCategory.VALID_RESOLVED
+            and r.resolved_ips
+            and (is_in_scope(r.domain, domain) or (r.scope == ScopeType.COMPANY_ASSET and not getattr(args, "strict_scope", False)))
+        }
+        all_discovered_urls = sorted(
+            set(aggregator.all_eligible_urls() if aggregator is not None else ()) | crawled_urls_all
+        )
+        recon_data = run_comprehensive_recon(
+            domain,
+            company=company,
+            args=args,
+            api_keys=api_keys,
+            host_ips=resolved_host_ips,
+            crawled_bodies=crawler_text_cache,
+            crawled_urls=all_discovered_urls,
+            subdomain_names=sorted(collector.records.keys()),
+            resolver=resolver,
+            logger=logger,
+        )
+
+    # Optional PathPlunderer / Dirb directory scan against alive in-scope endpoints
+    dir_scan_data: Dict[str, Any] = {}
+    dir_scan_choice = str(getattr(args, "dir_scan", "") or "").strip().lower()
+    if dir_scan_choice and not getattr(args, "offline", False):
+        alive_pairs: List[Tuple[str, Optional[int]]] = []
+        for row in alive_detailed_rows:
+            u = row.get("url")
+            c = row.get("http_status")
+            if u and c is not None and 200 <= int(c) < 400:
+                alive_pairs.append((str(u), int(c)))
+        if aggregator is not None:
+            for rec in aggregator.records.values():
+                if rec.scope_class == "in_scope" and rec.http_status is not None and 200 <= int(rec.http_status) < 400:
+                    alive_pairs.append((rec.url, int(rec.http_status)))
+        known_schemes: Dict[str, str] = {}
+        for u in list(crawled_urls_all) + (list(aggregator.records.keys()) if aggregator is not None else []):
+            hu = extract_host(u)
+            if hu and hu not in known_schemes and (u.startswith("http://") or u.startswith("https://")):
+                known_schemes[hu] = u.split("://", 1)[0]
+        for h, (h_code, _) in host_http_map.items():
+            if h_code is not None and 200 <= int(h_code) < 400 and is_in_scope(h, domain):
+                scheme = known_schemes.get(h, "https")
+                alive_pairs.append((f"{scheme}://{h}/", int(h_code)))
+        logger.info(
+            f"[*] Running optional directory scan (--dir-scan {dir_scan_choice}) on alive endpoints...",
+            COLORS.Fore.CYAN,
+        )
+        dir_scan_data = run_dir_scan(
+            alive_pairs,
+            domain,
+            tool_choice=dir_scan_choice,
+            wordlist=str(getattr(args, "dir_wordlist", "") or ""),
+            max_targets=int(getattr(args, "dir_max_targets", 10) or 10),
+            threads=int(getattr(args, "threads", 10) or 10),
+            timeout_per_target=int(getattr(args, "dir_timeout", 180) or 180),
+            allow_external_tools=not getattr(args, "no_external_tools", False),
+            logger=logger,
+        )
+        ds_status = dir_scan_data.get("status", "")
+        ds_detail = dir_scan_data.get("detail", "")
+        if ds_status == "completed":
+            logger.info(f"[+] [dir-scan] {ds_detail}", COLORS.Fore.GREEN)
+        else:
+            logger.warn(f"[!] [dir-scan] {ds_status}: {ds_detail}")
+        ds_findings = dir_scan_data.get("findings") or []
+        if ds_findings and aggregator is not None:
+            ds_tool = str(dir_scan_data.get("tool_used") or "dir_scan")
+            new_ds_urls = [str(f["url"]) for f in ds_findings if f.get("url")]
+            aggregator.add_urls(ds_tool, new_ds_urls)
+            for f in ds_findings:
+                fu = normalize_url(str(f.get("url") or ""))
+                fs = f.get("status")
+                if fu and fu in aggregator.records and fs:
+                    if aggregator.records[fu].http_status is None:
+                        aggregator.records[fu].http_status = int(fs)
+                    aggregator.records[fu].probe_status = "tested"
+            tool_counts[ds_tool] += len(new_ds_urls)
+            in_scope_endpoints = aggregator.in_scope_urls()
+            company_endpoints = aggregator.company_candidate_urls()
+            excluded_endpoints = sorted(aggregator.out_of_scope)
+            endpoint_stats = aggregator.build_summary_stats(sensitive_findings)
+            if do_endpoints and all_endpoints_path is not None:
+                all_endpoints_path = atomic_write_lines(base_out / "all_endpoints.txt", in_scope_endpoints)
+
     # Ensure confidences are finalized across all collected domain records
     sorted_records = sorted(collector.records.values(), key=lambda x: x.domain)
     for rec in sorted_records:
         rec.compute_confidence()
 
-    js_rows = [
-        {
-            "url": r.url,
-            "http_status": r.http_status,
-            "sources": sorted(r.sources),
-        }
-        for r in sorted(aggregator.records.values(), key=lambda x: x.url)
-        if r.is_js
-    ] if aggregator else []
+    if aggregator:
+        js_rows = [
+            {
+                "url": r.url,
+                "http_status": r.http_status,
+                "sources": sorted(r.sources),
+            }
+            for r in sorted(aggregator.records.values(), key=lambda x: x.url)
+            if r.is_js
+        ]
+    else:
+        js_rows = [
+            {"url": u, "http_status": crawler_js_cache[u][0] if u in crawler_js_cache else None, "sources": ["live_crawler"]}
+            for u in sorted(crawled_urls_all | set(crawler_js_cache.keys()))
+            if u.lower().split("?", 1)[0].endswith((".js", ".mjs", ".cjs"))
+        ]
+
+    ext_p = recon_data.get("extended_passive") or {}
 
     company_domains_list = [
         r.to_dict() for r in sorted_records
@@ -920,14 +1233,38 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
             "company_candidate_endpoints": len(company_endpoints),
             "excluded_endpoints": len(excluded_endpoints),
             "sensitive_files": len(sensitive_out),
+            "js_secrets": len(js_secret_findings),
+            "file_paths_extracted": len(file_path_findings),
             "takeover_findings": len(takeover_findings),
+            "emails_found": len(recon_data.get("emails") or []),
+            "github_repos": len((recon_data.get("github_recon") or {}).get("repositories") or []),
+            "github_secrets": len((recon_data.get("github_recon") or {}).get("secret_findings") or []),
+            "open_ports": sum(
+                len(s.get("open_ports") or [])
+                for s in ((recon_data.get("port_scan") or {}).get("scans") or [])
+            ),
+            "tls_issues": len((ext_p.get("tls_audit") or {}).get("issues") or []),
+            "http_sec_issues": len((ext_p.get("http_security") or {}).get("issues") or []),
+            "saas_detected": len((ext_p.get("saas_idp") or {}).get("saas_services") or []),
+            "cloud_buckets": len((ext_p.get("cloud_references") or {}).get("cloud_buckets") or []),
+            "dev_artifacts": len(ext_p.get("external_dev_footprint") or []),
+            "dir_scan_findings": len(dir_scan_data.get("findings") or []),
+            "available_tools": len(available_tools),
+            "missing_tools": len(missing_tools),
             **({"endpoint_stats": endpoint_stats} if endpoint_stats else {}),
+        },
+        "tool_inventory": {
+            "available": available_tools,
+            "missing": missing_tools,
+            "missing_details": missing_details,
         },
         "source_counts": dict(collector.source_counts),
         "preflight": [p.to_dict() for p in preflight_results],
         "domain_hosts": domain_hosts_rows,
         "company_domains": company_domains_list,
         "takeover_findings": [f.to_dict() for f in takeover_findings],
+        "recon": recon_data,
+        "dir_scan": dir_scan_data,
         "subdomains": {
             ValidationCategory.VALID_RESOLVED: [r.to_dict() for r in sorted_records if r.category == ValidationCategory.VALID_RESOLVED],
             ValidationCategory.VALID_UNRESOLVED: [r.to_dict() for r in sorted_records if r.category == ValidationCategory.VALID_UNRESOLVED],
@@ -943,11 +1280,16 @@ def execute_scan(domain: str, args, api_keys: Dict[str, str], logger: Diagnostic
             "alive": alive_lines,
             "alive_detailed": alive_detailed_rows,
             "javascript_urls": js_rows,
+            "js_secrets": [f.to_dict() for f in js_secret_findings],
+            "file_paths": [p.to_dict() for p in file_path_findings],
             "tool_counts": dict(tool_counts),
             "source_errors": dict(aggregator.source_errors) if aggregator else {},
             "detailed": [r.to_dict() for r in sorted(aggregator.records.values(), key=lambda x: x.url)] if aggregator else [],
         },
     }
+    highlights = build_juicy_highlights(report_payload)
+    report_payload["potentially_vulnerable_or_interesting"] = highlights
+    report_payload["summary"]["highlights_count"] = len(highlights)
 
     # Always write colourful segmented HTML, DOCX, and PDF reports
     saved_paths: Dict[str, Path] = {}

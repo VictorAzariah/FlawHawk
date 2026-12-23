@@ -247,7 +247,7 @@ async def test_endpoint_galaxy_and_nmap_profiles():
     eg = EndpointGalaxyAdapter()
     assert eg.is_available() is True
     ver = await eg.get_version()
-    assert ver == "4.3.0"
+    assert ver == "4.12.0"
 
     prof_a = build_tcp_profile_command("nmap", ["127.0.0.1"], profile="default_ports", use_syn=False)
     prof_b = build_tcp_profile_command("nmap", ["127.0.0.1"], profile="all_ports", use_syn=False)

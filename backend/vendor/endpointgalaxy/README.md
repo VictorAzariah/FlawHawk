@@ -14,7 +14,7 @@
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square&logo=python)](https://python.org)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-purple?style=flat-square)](https://github.com/VictorAzariah/EndpointGalaxy)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-4.2.0-orange?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-4.12.0-orange?style=flat-square)](CHANGELOG.md)
 
 </div>
 
@@ -33,12 +33,12 @@ It combines **15+ passive intelligence sources**, organization-name discovery, m
 ### Subdomain Discovery & Validation Engine
 | Phase | Technique | Sources & Capabilities |
 |---|---|---|
-| 1 | CLI tools | `amass` (passive/active), `subfinder`, `assetfinder`, `findomain` |
-| 2 | Free passive APIs | `crt.sh`, `HackerTarget`, `CertSpotter`, `RapidDNS`, `BufferOver`, `ThreatMiner`, `ThreatCrowd`, `AlienVault OTX`, `LeakIX` |
+| 1 | CLI tools | `amass` (passive/active), `subfinder`, `assetfinder`, `findomain`, `chaos`, `github-subdomains`, `gitlab-subdomains`, `sublist3r`, `tlsx`, `cero`, `uncover`, `dnsrecon` |
+| 2 | Free passive APIs | `crt.sh`, `HackerTarget`, `CertSpotter`, `RapidDNS`, `BufferOver`, `ThreatMiner`, `ThreatCrowd`, `AlienVault OTX`, `LeakIX`, `Anubis-DB`, `URLScan/DNS`, `Wayback/DNS` |
 | 3 | API-key sources | `Shodan`, `SecurityTrails`, `VirusTotal v3`, `FullHunt`, `BinaryEdge`, `Censys`, `Chaos`, `ZoomEye` |
 | 4 | Company discovery | `crt.sh/org`, `ViewDNS Reverse WHOIS`, `Shodan org`, `Censys org`, `theHarvester` |
 | 5 | Active techniques | Zone transfer (`AXFR`), multi-probe wildcard detection, DNS brute-force (`puredns`/`shuffledns`/`massdns`/Python fallback) |
-| 6 | ASN enrichment | `ipinfo` lookup + `amass` ASN enumeration |
+| 6 | ASN enrichment | `ipinfo` lookup + `asnmap` CIDR mapping + `amass` ASN enumeration |
 | 7 | Permutations | `dnsgen` / `altdns` / bounded Python permutation engine |
 | 8 | Verification | Multi-resolver DNS (`A`/`AAAA`/`CNAME`, `SERVFAIL` fallback) + optional `dnsx` pass |
 
@@ -47,17 +47,29 @@ It combines **15+ passive intelligence sources**, organization-name discovery, m
 - **Noise rejection**: rejects URLs, paths, query strings, IPv4/IPv6 addresses, emails/userinfo, and malformed wildcards before results enter reports.
 - **Wildcard DNS resilience**: probes random cryptographic labels across `A`, `AAAA`, and `CNAME` records (including sub-zones and rotating IPs).
 - **Transparent categories**: cleanly separates valid DNS-resolved domains, unresolved valid domains, potential wildcards, and rejected candidates.
-- **Machine-readable output**: optional `--json` (`report.json`) and `subdomains_detailed.tsv` with source attribution, DNS status, wildcard flags, `first_seen` timestamps, HTTP status, and confidence classification.
+- **Machine-readable & colourful document output**: optional `--json` (`report.json`) plus segmented colourful CLI tables and `report.html`, `report.docx`, and `report.pdf` reports led by a prioritized **"0. Potentially Vulnerable or Interesting"** section (`Critical` → `Info`) aggregating takeovers, masked secrets, passive CVEs, risky open ports, sensitive URLs, posture risks, cloud buckets, leaked paths, and high-value hosts first
 
 ### Endpoint Collection, Takeover Checks & Probing
 - **Wayback Machine** (`CDX` API with `resumeKey` pagination + `waybackurls`) in **both** individual domain mode and `--company` mode
 - **CommonCrawl** (dynamic latest `cdx-api` indices via `collinfo.json`, pagination, and custom `--cc-index`)
 - **AlienVault OTX** & **URLScan.io** (scope-prioritized)
-- **Crawlers**: `gau` / `getallurls`, `gospider`, `hakrawler` (with tagged/relative JS extraction), `katana`
+- **Crawlers & multi-file secrets in all modes by default**: built-in PathPlunderer-style `LivePageCrawler` (right-page HTML/JS/CSS/sitemap/open-directory crawling with SPA deduplication & static-junk filtering) + external `gau`, `urlfinder`, `gospider`, `hakrawler`, `katana`, and multi-file secret/path extraction run across `subdomains`, `endpoints`, and `both` modes by default (unless disabled via `--no-crawl`, `--no-js-secrets`/`--no-file-secrets`, `--no-http-probe`, or `--offline`)
 - **403 & error-host resilience**: passive/archive discovery continues cleanly even when live targets return `401`, `403`, `404`, `429`, `5xx`, timeouts, or TLS errors
 - **Non-destructive subdomain takeover checks**: correlates dangling `CNAME` records and provider fingerprints (`potential` to `manually_verified`), suppressing generic 404/NXDOMAIN false positives
 - **Context-aware sensitive URL classification**: structural scoring over path segments, extensions, filenames, and query parameter metadata instead of noisy substring matching
-- **API credential preflight & tool health**: `--preflight` safely validates configured keys before scanning; `--check-tools` audits 18 external binaries plus Common Crawl and Wayback APIs
+- **Multi-file secret, credential & file-path extraction (`--no-js-secrets` / `--no-file-secrets`, `--js-max-files` / `--max-secret-files`)**: scans ALL potential fetched text files (JS, HTML, JSON, `.env`, YAML, XML, `.map`, INI, properties, config, SQL, logs, txt — skipping binary/vendor assets and HTML error pages) to detect exposed cloud/API keys, DB credentials, tokens, OS file paths, source-map paths, config refs, and internal API routes with strict value masking
+- **Full OSINT & Nmap Recon Suite (enabled automatically with `--company` or `--mode both`)**:
+  - **WHOIS / RDAP Lookup & Risk Audit**: checks expiry window, registrar transfer lock (`clientTransferProhibited`), DNSSEC, risky EPP statuses, exposed contacts, and dangling NS hostnames
+  - **DNS & MX Lookup Audit**: queries `A`, `AAAA`, `NS`, `MX`, `TXT`, `DMARC`, `CAA`, `SOA`, highlighting permissive SPF (`+all`), missing/weak DMARC, dangling MX targets, and missing CAA
+  - **Reverse IP & Shodan / Censys Enumeration**: resolves PTR records, HackerTarget co-hosted domains, free Shodan InternetDB ports/CVEs, and optional Shodan/Censys API services
+  - **Multi-source Surface-Web Email Scraping**: collects emails from live pages, WHOIS, `theHarvester`, Hunter.io, OpenPGP keyserver, and GitHub commits **with exact discovery source/URL attribution**
+  - **GitHub Recon**: discovers company orgs & repositories and hunts secrets via `trufflehog`, `gitleaks`, `gitdorker` (`gitdocker` alias), and native GitHub API inspection
+  - **Digital Media Senior Management Disclosures**: parses public corporate leadership/team pages, JSON-LD `Person` schemas, public Wikipedia entries, and GitHub org profiles
+  - **Active Nmap Port Scanning**: runs `nmap -p- -sS -Pn -n --min-rate 140 <host> --open -sVC` across unique resolving IPs (with automatic `-sT` fallback if raw-socket/Npcap privileges are unavailable)
+  - **Extended Passive Red-Team Checks (`endpointgalaxy/passive_redteam.py`, `--no-extended-passive`)**: TLS certificate & protocol posture (SANs, expiry, `< TLSv1.2`), HTTP security headers/CORS/cookies/WAF/tech-stack fingerprinting, extended email auth (MTA-STS, TLS-RPT, BIMI, 14 DKIM selectors, SPF lookup depth, DMARC `pct`/`rua`), SaaS & Entra ID/OIDC tenant + SRV fingerprinting, BGP/ASN/netblock summary, passive cloud storage bucket & external workspace references, npm/PyPI/Docker Hub/GitLab/SwaggerHub footprint, well-known files (`security.txt`, Android/iOS app links, `crossdomain.xml`, sensitive `robots.txt` rules, pure-Python Shodan `http.favicon.hash`), linked social profiles, high-value subdomain naming patterns, and tailored OSINT dork pivots
+- **Curated 1,441-word active DNS brute-force wordlist**: enabled by default in `--mode both` and `--company` modes
+- **API credential preflight & tool health**: `--preflight` safely validates configured keys before scanning; `--check-tools` audits 35 external binaries plus Common Crawl and Wayback APIs; scan startup flags missing external tools with grouped `[WARNING]` banners and warning badges in reports
+- **Optional directory scanning (`--dir-scan {auto,pathplunderer,dirb}`)**: opt-in directory discovery on alive in-scope (`2xx`/`3xx`) endpoints (disabled by default; no 403/WAF bypass flags; masks any secrets reported by PathPlunderer JSONL; supports `--dir-wordlist`, `--dir-max-targets`, and `--dir-timeout`)
 
 ---
 
@@ -66,7 +78,7 @@ It combines **15+ passive intelligence sources**, organization-name discovery, m
 - **Python**: 3.9 or higher (tested on 3.9–3.13)
 - **Operating Systems**: Windows 10 / 11, Kali Linux, Ubuntu, Debian, and other standard Linux distributions
 - **Python packages**: `httpx`, `tldextract`, `idna`, `colorama`, `dnspython`, `requests`
-- **Optional external tools**: `subfinder`, `amass`, `assetfinder`, `findomain`, `dnsx`, `puredns`, `shuffledns`, `massdns`, `waybackurls`, `gau`, `gospider`, `hakrawler`, `katana`, `dnsgen`, `altdns`, `theHarvester`, `dig` (core scans run without any external tools installed)
+- **Optional external tools**: `subfinder`, `amass`, `assetfinder`, `findomain`, `chaos`, `github-subdomains`, `gitlab-subdomains`, `sublist3r`, `tlsx`, `cero`, `asnmap`, `uncover`, `dnsrecon`, `dnsx`, `puredns`, `shuffledns`, `massdns`, `waybackurls`, `gau`, `urlfinder`, `gospider`, `hakrawler`, `katana`, `pathplunderer`, `dirb`, `dnsgen`, `altdns`, `theHarvester`, `nmap`, `trufflehog`, `gitleaks`, `gitdorker`, `whois`, `dig`, `git` (core scans run without any external tools installed)
 
 ---
 
@@ -173,7 +185,7 @@ endpointgalaxy example.com --company "Acme Corp" \
     --securitytrails-key YOUR_KEY \
     --virustotal-key YOUR_KEY \
     --chaos-key YOUR_KEY \
-    --censys-id YOUR_ID --censys-secret YOUR_SECRET
+    --censys-token YOUR_PAT --censys-org-id YOUR_ORG_UUID
 ```
 
 ---
@@ -209,14 +221,25 @@ endpointgalaxy example.com --company "Acme Corp" \
 ### 4. Company and Organization Discovery
 | Option | Description |
 |---|---|
-| `--company NAME` | Organization name for reverse WHOIS, CT org, Shodan/Censys org |
+| `--company NAME` | Organization name for full OSINT recon, company assets, WHOIS/GitHub/email/port scan |
+| `--no-recon` | Skip automatic extended OSINT/port-scan suite in `--company` / `--mode both` |
+| `--no-whois` | Skip WHOIS / RDAP lookup and registrar vulnerability audit |
+| `--no-dns-audit` | Skip DNS/MX/SPF/DMARC/CAA posture audit |
+| `--no-reverse-ip` | Skip Reverse IP & Shodan/Censys service enumeration |
+| `--no-emails` | Skip multi-source surface-web email scraping |
+| `--no-github-recon` | Skip GitHub repo discovery and TruffleHog/GitLeaks secret recon |
+| `--no-management` | Skip public digital media senior management scraping |
+| `--no-extended-passive` | Skip extended passive red-team checks (TLS, headers, DKIM/MTA-STS, SaaS/IdP, ASN, buckets, registries, well-known) |
+| `--no-port-scan` | Skip Nmap port scanning on resolving hosts |
+| `--nmap-max-hosts N` | Max unique resolving IPs for Nmap port scan (default: `5`) |
+| `--nmap-timeout SECS` | Per-host Nmap timeout in seconds (default: `0` = no timeout; stops only if unreachable) |
 
 ### 5. DNS Options
 | Option | Description |
 |---|---|
 | `--no-zone-transfer` | Skip DNS zone transfer (AXFR) checks |
 | `--no-bruteforce` | Skip DNS brute-force discovery |
-| `--wordlist PATH` | Custom wordlist merged with built-in 488-word list |
+| `--wordlist PATH` | Custom wordlist merged with built-in 1441-word list |
 | `--no-permutations` | Skip subdomain permutation scanning |
 | `--no-asn` | Skip ASN enrichment and Amass ASN enumeration |
 | `--no-takeover` | Skip non-destructive subdomain takeover checks |
@@ -233,12 +256,21 @@ endpointgalaxy example.com --company "Acme Corp" \
 | `--no-robots` | Skip `robots.txt` and `sitemap.xml` parsing |
 | `--no-wayback` | Skip Wayback Machine CDX API collection |
 | `--no-commoncrawl` | Skip CommonCrawl index collection |
+| `--no-crawl` | Skip built-in PathPlunderer-style live page crawling |
+| `--crawl-depth N` | Max recursive depth for live page crawling (default: `3`) |
+| `--crawl-max-pages N` | Max pages crawled per live host (default: `120`) |
+| `--no-js-secrets`, `--no-file-secrets` | Skip scanning potential files (JS/HTML/JSON/YAML/ENV/XML/config) for secrets & file paths |
+| `--js-max-files N`, `--max-secret-files N` | Max potential files to scan for secrets & file paths (default: `150`) |
 
 ### 7. HTTP Probing
 | Option | Description |
 |---|---|
 | `--alive` | Probe all in-scope endpoints for HTTP status codes |
 | `--no-http-probe` | Skip HTTP probing of hosts and sensitive URLs |
+| `--dir-scan TOOL` | Optional directory scan on alive endpoints: `auto`, `pathplunderer`, or `dirb` |
+| `--dir-wordlist PATH` | Custom wordlist for `--dir-scan` (`pathplunderer -w` / `dirb` wordlist) |
+| `--dir-max-targets N` | Max alive endpoints scanned by `--dir-scan` (default: `10`) |
+| `--dir-timeout SECS` | Per-target timeout in seconds for `--dir-scan` (default: `180`) |
 
 ### 8. API Configuration
 | Option | Environment Variable | Service |
@@ -251,11 +283,16 @@ endpointgalaxy example.com --company "Acme Corp" \
 | `--fullhunt-key KEY` | `FULLHUNT_API_KEY` | FullHunt.io |
 | `--binaryedge-key KEY` | `BINARYEDGE_API_KEY` | BinaryEdge |
 | `--chaos-key KEY` | `CHAOS_API_KEY` | ProjectDiscovery Chaos |
-| `--censys-id ID` | `CENSYS_API_ID` | Censys API ID |
-| `--censys-secret SECRET` | `CENSYS_API_SECRET` | Censys API Secret |
+| `--censys-token PAT` | `CENSYS_API_TOKEN` / `CENSYS_PAT` | Censys Platform v3 Personal Access Token |
+| `--censys-org-id UUID` | `CENSYS_ORG_ID` | Optional Censys Organization ID (Starter/Enterprise credits) |
+| `--censys-id ID` | `CENSYS_API_ID` | Legacy Censys v2 API ID (deprecated; prefer `--censys-token`) |
+| `--censys-secret SECRET` | `CENSYS_API_SECRET` | Legacy Censys v2 API Secret (deprecated; prefer `--censys-token`) |
 | `--zoomeye-key KEY` | `ZOOMEYE_API_KEY` | ZoomEye |
 | `--leakix-key KEY` | `LEAKIX_API_KEY` | LeakIX |
 | `--ipinfo-token TOKEN` | `IPINFO_TOKEN` | IPinfo ASN lookup |
+| `--github-token TOKEN` | `GITHUB_TOKEN` | GitHub Personal Access Token |
+| `--gitlab-token TOKEN` | `GITLAB_TOKEN` | GitLab Personal Access Token (`gitlab-subdomains`) |
+| `--hunter-key KEY` | `HUNTER_API_KEY` | Hunter.io email discovery |
 
 ### 9. Performance and Timeouts
 | Option | Description |
@@ -270,7 +307,7 @@ endpointgalaxy example.com --company "Acme Corp" \
 | Option | Description |
 |---|---|
 | `-o, --output DIR` | Output directory (default: `./<domain>`) |
-| `--json` | Write structured JSON report (`report.json`) |
+| `--json` | Also write structured JSON report (`report.json`) |
 | `--resume` | Resume an interrupted scan from `scan_state.json` |
 
 ### 11. Update and Version
@@ -349,7 +386,7 @@ endpointgalaxy --update
 ```
 
 - **Git checkout**: verifies remote URL and clean working tree, fast-forwards safely (`--ff-only`), never discards uncommitted changes, syncs requirements, and verifies the updated version.
-- **pip installation**: queries the latest stable GitHub release and upgrades via the active Python interpreter (`sys.executable -m pip`), verifying the resulting version. On Windows, if the running `endpointgalaxy.exe` wrapper is locked by the OS while an update is available, `--update` safely aborts before touching files and prints the exact `python -m endpointgalaxy --update` command.
+- **pip installation**: queries the latest stable GitHub release and upgrades via the active Python interpreter (`sys.executable -m pip`), automatically adding `--break-system-packages` on non-virtualenv PEP 668 Linux system Python installations (`Kali`/`Debian`/`Ubuntu`) and verifying the resulting version. On Windows, if the running `endpointgalaxy.exe` wrapper is locked by the OS while an update is available, `--update` safely aborts before touching files and prints the exact `python -m endpointgalaxy --update` command.
 - **Source archive (without `.git`)**: detects missing Git metadata and prints safe clone/pip recovery commands without overwriting files.
 
 ---
@@ -365,25 +402,15 @@ endpointgalaxy --update
 
 ## 15. Output Structure
 
-All scan outputs are written atomically inside `./<domain>/` (or the directory passed to `-o/--output`):
+All scan results are presented in segmented colourful CLI tables and written atomically inside `./<domain>/` (or the directory passed to `-o/--output`). Only `all_endpoints.txt` is generated as a `.txt` file; all categorized domains, host probes, takeovers, sensitive URLs, and endpoint classifications are included cleanly inside `report.html`, `report.docx`, and `report.pdf`:
 
 ```text
 example.com/
-├── subdomains.txt            # Validated, DNS-resolved subdomains (or +unresolved with --include-unresolved)
-├── validated_subdomains.txt  # Strictly valid and DNS-resolved non-wildcard subdomains
-├── unresolved_subdomains.txt # Syntactically valid subdomains not currently resolving
-├── wildcard_subdomains.txt   # Potential wildcard DNS matches
-├── rejected_candidates.txt   # Invalid, malformed, or out-of-scope entries with reasons
-├── subdomains_detailed.tsv   # Tab-separated metadata (status, wildcard, confidence, first_seen, IPs)
-├── domains.txt               # Probed host HTTP status codes (or timeout/tls/resolve status)
-├── takeover_findings.txt     # Confidence-scored subdomain takeover candidates (when detected)
-├── all_endpoints.txt         # Deduplicated in-scope URLs
-├── company_endpoints.txt     # Verified company-domain endpoints (with --company)
-├── endpoints_detailed.tsv    # Tab-separated endpoint URLs, sources, first_seen, HTTP status
-├── excluded_endpoints.txt    # Filtered out-of-scope URLs
-├── sensitive_files.txt       # Context-scored sensitive URLs with category, score, and HTTP status
-├── alive_endpoints.txt       # HTTP status codes for all endpoints (with --alive)
-├── report.json               # Full structured JSON report (with --json)
+├── all_endpoints.txt         # Deduplicated in-scope URLs (the sole .txt output, in endpoint modes)
+├── report.html               # Colourful, segmented, searchable HTML5 dashboard
+├── report.docx               # Colourful, segmented Word report (Landscape OOXML)
+├── report.pdf                # Colourful, segmented multi-page PDF report
+├── report.json               # Full structured JSON report (when --json is passed)
 └── scan_state.json           # Phase checkpoint used by --resume
 ```
 

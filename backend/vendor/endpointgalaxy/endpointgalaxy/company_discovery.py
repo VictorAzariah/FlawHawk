@@ -142,18 +142,58 @@ def fetch_shodan_org(
 
 def fetch_censys_org(
     company: str,
-    censys_id: str,
-    censys_secret: str,
+    censys_id: str = "",
+    censys_secret: str = "",
     *,
+    api_token: str = "",
+    org_id: str = "",
     timeout: float = 25.0,
     retries: int = 2,
     logger: Optional[DiagnosticLogger] = None,
 ) -> List[str]:
-    """Censys certificate search by organization name."""
-    if not company or not censys_id or not censys_secret:
+    """Censys Platform v3 organization search (PAT preferred) with legacy v2 fallback."""
+    pat = (api_token or "").strip()
+    oid = (org_id or "").strip()
+    if not company or (not pat and (not censys_id or not censys_secret)):
         return []
     domains_found: Set[str] = set()
     try:
+        if pat:
+            from .passive_sources import _extract_censys_v3_hostnames
+
+            headers = {
+                "Authorization": f"Bearer {pat}",
+                "Accept": "application/json",
+            }
+            params: Dict[str, str] = {}
+            if oid:
+                headers["X-Organization-ID"] = oid
+                params["organization_id"] = oid
+            r = http_request_with_retry(
+                "POST",
+                "https://api.platform.censys.io/v3/global/search/query",
+                headers=headers,
+                params=params or None,
+                json_body={"query": f'web.cert.parsed.subject.organization: "{company}"', "page_size": 100},
+                timeout=timeout,
+                retries=retries,
+                logger=logger,
+                source_name="Censys/v3-org",
+            )
+            if not r or r.status_code != 200:
+                if r is not None:
+                    print(COLORS.Fore.YELLOW + f"    [Censys/v3-org] HTTP {r.status_code}")
+                return []
+            data = r.json()
+            if isinstance(data, dict):
+                for hit in (data.get("result") or {}).get("hits") or []:
+                    for name in _extract_censys_v3_hostnames(hit):
+                        outcome = validate_and_normalize_domain(name, allow_leading_wildcard_strip=True)
+                        if outcome.is_valid and not looks_like_filename_noise(outcome.normalized):
+                            domains_found.add(outcome.normalized)
+            print(COLORS.Fore.CYAN + f"    [Censys/v3-org='{company}'] {len(domains_found)} entries")
+            return sorted(domains_found)
+
         r = http_request_with_retry(
             "POST",
             "https://search.censys.io/api/v2/certificates/search",

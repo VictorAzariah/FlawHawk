@@ -1,5 +1,5 @@
 """
-Integrated EndpointGalaxy v4.3.0 (MIT License) adapter.
+Integrated EndpointGalaxy v4.12.0 (MIT License) adapter.
 Executes EndpointGalaxy directly from the bundled Python module in passive-first mode
 or approval-gated active recon inside the Red Team Reconnaissance workflow.
 """
@@ -35,9 +35,14 @@ def build_passive_endpoint_galaxy_command(tool_path: str, domain: str, company_n
         "subdomains",
         "--no-external-tools",
         "--no-amass-active",
+        "--no-findomain",
+        "--no-port-scan",
+        "--no-crawl",
+        "--no-js-secrets",
         "--no-zone-transfer",
         "--no-bruteforce",
         "--no-permutations",
+        "--no-recon",
         "--json",
     ]
     if company_name.strip():
@@ -46,7 +51,7 @@ def build_passive_endpoint_galaxy_command(tool_path: str, domain: str, company_n
 
 
 class EndpointGalaxyAdapter:
-    """In-process & CLI integration wrapper for EndpointGalaxy v4.3.0."""
+    """In-process & CLI integration wrapper for EndpointGalaxy v4.12.0."""
 
     def __init__(self, custom_path: Optional[str] = None) -> None:
         self.binary = find_endpoint_galaxy(custom_path)
@@ -97,14 +102,41 @@ class EndpointGalaxyAdapter:
                 no_amass_active=not allow_active,
                 no_assetfinder=True,
                 no_subfinder=True,
+                no_findomain=True,
+                no_passive_apis=False,
+                no_recon=not allow_active,
+                no_whois=not allow_active,
+                no_dns_audit=not allow_active,
+                no_reverse_ip=True,
+                no_emails=not allow_active,
+                no_github_recon=not allow_active,
+                no_management=True,
+                no_extended_passive=not allow_active,
+                no_port_scan=True,  # FlawHawk owns scoped Nmap port scanning
+                nmap_max_hosts=0,
+                nmap_timeout=0,
                 no_zone_transfer=not allow_active,
                 no_bruteforce=not allow_active,
                 wordlist=wordlist_path,
                 no_permutations=True,
+                no_asn=False,
                 dnsx_verify=False,
                 no_dns_verify=False,
                 no_http_probe=not allow_active,
                 no_takeover=False,
+                no_robots=not allow_active,
+                no_wayback=False,
+                no_commoncrawl=False,
+                no_crawl=not allow_active,
+                crawl_depth=2,
+                crawl_max_pages=40,
+                no_js_secrets=not allow_active,
+                js_max_files=40,
+                dir_scan="",  # FlawHawk owns PathPlunderer directory discovery
+                dir_wordlist="",
+                dir_max_targets=5,
+                dir_timeout=120,
+                cc_index="",
                 include_unresolved=True,
                 strict_scope=strict_scope,
                 skip_preflight=True,
@@ -115,6 +147,9 @@ class EndpointGalaxyAdapter:
                 resolvers=None,
                 otx_limit=100,
                 urlscan_limit=100,
+                no_color=True,
+                verbose=False,
+                debug=False,
             )
             if ctx:
                 ctx.update(
@@ -139,6 +174,7 @@ class EndpointGalaxyAdapter:
             wildcards = sub_bucket.get("potential_wildcard") or []
             takeovers = parsed.get("takeover_findings") or []
             endpoints_info = parsed.get("endpoints") or {}
+            sensitive = endpoints_info.get("sensitive_findings") or parsed.get("sensitive_findings") or []
 
             all_subs = sorted({
                 *(r.get("domain", "") for r in resolved),
@@ -153,7 +189,11 @@ class EndpointGalaxyAdapter:
                 "unresolved": unresolved,
                 "wildcards": wildcards,
                 "takeover_findings": takeovers,
-                "sensitive_findings": parsed.get("sensitive_findings") or [],
+                "sensitive_findings": sensitive,
+                "js_secrets": endpoints_info.get("js_secrets") or [],
+                "file_paths": endpoints_info.get("file_paths") or [],
+                "highlights": parsed.get("potentially_vulnerable_or_interesting") or [],
+                "recon": parsed.get("recon") or {},
                 "endpoints": endpoints_info,
                 "html_report_generated": (out_dir / "report.html").is_file(),
                 "raw_report": parsed,

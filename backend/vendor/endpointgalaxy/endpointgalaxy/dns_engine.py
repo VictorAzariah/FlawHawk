@@ -339,7 +339,7 @@ def _python_resolve_candidates(
     candidates: Sequence[str],
     resolver: MultiResolver,
     detector: Optional[WildcardDetector] = None,
-    max_workers: int = 50,
+    max_workers: int = 80,
 ) -> List[str]:
     """Resolve candidate FQDNs in parallel using MultiResolver and filter wildcards."""
     unique_cands: List[str] = []

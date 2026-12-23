@@ -37,7 +37,7 @@
 - **Brand-First Pitch-Black & High-Contrast Light UI**: Crisp Obsidian & Electric Cyan cybersecurity identity across Web UI, favicon, HTML/DOCX/PDF report covers, and colorful CLI ASCII telemetry — toggleable anytime between Pitch-Black (`#000000`) and Light Mode.
 - **Strict Scope & Safety Governance Engine**: Explicit IP/CIDR/domain allowlists, exclusions, active testing hours, per-host request-rate governors, Global Pause/Resume/Emergency Stop, per-task stop/restart, and full command audit logs.
 - **45 Integrated Security Tools & 76 Bundled Wordlists**:
-  - **Bundled Internal Modules & Wordlists**: Built-in **PathPlunderer v4.3** (`74` wordlists including `common.txt`), **EndpointGalaxy v4.3.0**, and **Kiterunner** `routes-small.kite` + `routes-large.kite` (`wordlists/kiterunner/`).
+  - **Bundled Internal Modules & Wordlists**: Built-in **PathPlunderer v4.3** (`74` wordlists including `common.txt`), **EndpointGalaxy v4.12.0**, and **Kiterunner** `routes-small.kite` + `routes-large.kite` (`wordlists/kiterunner/`).
   - **Network, Protocol & AD Stack**: `Nmap`, `NetExec`, `Enum4linux-ng`, `smbclient`, `rpcclient`, `ldapsearch`, `snmpwalk`, `showmount`, `rpcinfo`, `ssh-audit`, `testssl.sh`, `sslscan`, and `BloodHound` / `bloodhound-python` — plus FlawHawk's **30+ protocol** non-destructive analyzer (including silent Telnet `CWE-319` detection).
   - **Web, Crawling, JS/TS & SQLi**: `Nuclei`, `httpx`, `Katana`, `OWASP OFFAT`, `Wapiti`, `SQLMap` + `Ghauri` compatibility fallback, `WPScan` (OS-vaulted API key), `Nikto`, `WhatWeb`, `Gobuster`, `Feroxbuster`, `OWASP ZAP`, optional **Burp Suite** proxy/REST bridge (Community & Pro edition-aware), and FlawHawk's **JS/TS Shannon-entropy secret & route analyzer**.
   - **Dedicated API, Recon & Cloud Stack**: `Prowler v5` (isolated `/opt/prowler-venv` in `worker-cloud` for IaC/AWS/Azure/GCP/Kubernetes CSPM), `Kiterunner` (`v1.0.2`), `Schemathesis`, `Arjun`, `Pynt` (isolated `.venv_pynt` / `/opt/pynt-venv`), `Subfinder`, `dnsx`, `Amass`, `CloudEnum`, `LazyS3` (scoped metadata policy), `Trivy`, and opt-in `gcloud storage` report export/fetch.
@@ -136,7 +136,7 @@ Executes a structured **9-stage workflow** (Scope confirmation -> Passive recon 
 
 | Tool | Role in FlawHawk | Runtime / Policy |
 | --- | --- | --- |
-| `endpoint_galaxy` | External attack-surface & subdomain discovery + reporting (`v4.3.0`) | Bundled internal module (MIT) |
+| `endpoint_galaxy` | External attack-surface & subdomain discovery, OSINT recon, JS/file secret checks & reporting (`v4.12.0`) | Bundled internal module (MIT) |
 | `subfinder` | Passive subdomain discovery via CT logs & public feeds | `worker-web` (`2.17.0`) & native/WSL |
 | `amass` | OWASP ASN/DNS intelligence & attack-surface mapping | Native/WSL |
 | `dnsx` | Structured DNS resolution, CNAME tracing & wildcard validation | `worker-web` (`1.3.1`) & native/WSL |

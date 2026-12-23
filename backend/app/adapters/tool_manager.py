@@ -3,7 +3,7 @@ Cross-platform Tool Manager for FlawHawk:
 - Read-only tool & cross-environment status auditing (`--check-tool-status`)
 - Independent, checksum/package-manager-backed external tool updates (`--update-tools`)
 - Rich registry metadata (categories, OS support, rate limits, risk tiers, last execution telemetry)
-- Strict protection of updated local PathPlunderer v4.3 & EndpointGalaxy v4.3.0 modules
+- Strict protection of updated local PathPlunderer v4.3 & EndpointGalaxy v4.12.0 modules
 """
 
 from __future__ import annotations
@@ -452,7 +452,7 @@ class ToolManager:
                 {"name": "js_analyzer", "status": "active", "description": "Static JS/TS/SourceMap endpoint extraction & entropy secret validator"},
                 {"name": "version_intel", "status": "active", "description": "Nmap/Nuclei CVE version intelligence with distro backport awareness & cache"},
                 {"name": "pathplunderer_internal", "status": "active", "description": "Bundled PathPlunderer v4.3 safe directory / subdomain / vhost engine"},
-                {"name": "endpointgalaxy_internal", "status": "active", "description": "Bundled EndpointGalaxy v4.3.0 attack surface engine"},
+                {"name": "endpointgalaxy_internal", "status": "active", "description": "Bundled EndpointGalaxy v4.12.0 attack surface engine"},
                 {"name": "burp_bridge", "status": "active", "description": "Switchable Burp Suite proxy forwarding & REST correlation bridge"},
                 {"name": "severity_engine", "status": "active", "description": "Deterministic CVSS / evidence / confidence severity engine"},
                 {"name": "report_generator", "status": "active", "description": "Built-in HTML, DOCX, and PDF report engine"},

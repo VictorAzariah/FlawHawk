@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import re
 from typing import Dict, List, Optional, Set
 from urllib.parse import quote as url_quote
 
 from .utils import COLORS, DiagnosticLogger, http_request_with_retry
-from .validation import is_in_scope, validate_and_normalize_domain
+from .validation import extract_host, is_in_scope, validate_and_normalize_domain
 
 
 def _record_first_seen(meta: Optional[Dict[str, str]], domain: str, ts: Optional[str]) -> None:
@@ -19,6 +20,27 @@ def _record_first_seen(meta: Optional[Dict[str, str]], domain: str, ts: Optional
     prev = meta.get(domain)
     if not prev or ts_clean < prev:
         meta[domain] = ts_clean
+
+
+def _format_api_error(resp, hint: str = "") -> str:
+    """Return a concise, sanitized API error detail alongside the HTTP status code."""
+    status = getattr(resp, "status_code", "?")
+    detail = ""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            for key in ("error", "message", "detail", "reason"):
+                val = payload.get(key)
+                if isinstance(val, str) and val.strip():
+                    detail = val.strip()[:120]
+                    break
+                if isinstance(val, dict) and isinstance(val.get("message"), str):
+                    detail = val["message"].strip()[:120]
+                    break
+    except Exception:
+        detail = ""
+    parts = [p for p in (detail, hint) if p]
+    return f"HTTP {status} ({'; '.join(parts)})" if parts else f"HTTP {status}"
 
 
 def _safe_json(resp, source: str, logger: Optional[DiagnosticLogger]) -> Optional[object]:
@@ -439,7 +461,11 @@ def fetch_shodan_subdomains(
         )
         if not r or r.status_code != 200:
             if r is not None:
-                print(COLORS.Fore.YELLOW + f"    [Shodan] HTTP {r.status_code}")
+                hint = (
+                    "Shodan free tier supports InternetDB host lookup, not /dns/domain"
+                    if r.status_code == 403 else ""
+                )
+                print(COLORS.Fore.YELLOW + f"    [Shodan] {_format_api_error(r, hint)}")
             return []
         data = _safe_json(r, "Shodan", logger)
         if not isinstance(data, dict):
@@ -627,20 +653,99 @@ def fetch_binaryedge(
     return sorted(hosts)
 
 
+def _extract_censys_v3_hostnames(hit: object) -> List[str]:
+    """Extract candidate domain names/SANs/hostnames from a Censys Platform v3 search hit."""
+    if not isinstance(hit, dict):
+        return []
+    found: List[str] = []
+    # Unwrap possible v3 resource wrappers cleanly
+    containers: List[dict] = [hit]
+    for wrap_key in ("webproperty_v1", "certificate_v1", "host_v1", "web_property", "certificate", "host", "resource"):
+        sub = hit.get(wrap_key)
+        if isinstance(sub, dict):
+            containers.append(sub)
+            inner = sub.get("resource")
+            if isinstance(inner, dict):
+                containers.append(inner)
+    for obj in containers:
+        if isinstance(obj.get("names"), list):
+            found.extend(str(x) for x in obj["names"] if x)
+        for field in ("hostname", "host_id"):
+            val = obj.get(field)
+            if isinstance(val, str) and val.strip():
+                found.append(val.strip())
+        wp_id = obj.get("webproperty_id")
+        if isinstance(wp_id, str) and wp_id.strip():
+            found.append(wp_id.split(":", 1)[0].strip())
+        dns_obj = obj.get("dns")
+        if isinstance(dns_obj, dict):
+            for k in ("names", "reverse_dns"):
+                v = dns_obj.get(k)
+                if isinstance(v, list):
+                    found.extend(str(x) for x in v if x)
+                elif isinstance(v, dict) and isinstance(v.get("names"), list):
+                    found.extend(str(x) for x in v["names"] if x)
+        cert_obj = obj.get("cert")
+        if isinstance(cert_obj, dict) and isinstance(cert_obj.get("names"), list):
+            found.extend(str(x) for x in cert_obj["names"] if x)
+    return found
+
+
 def fetch_censys_subdomains(
     domain: str,
-    censys_id: str,
-    censys_secret: str,
+    censys_id: str = "",
+    censys_secret: str = "",
     *,
+    api_token: str = "",
+    org_id: str = "",
     timeout: float = 25.0,
     retries: int = 2,
     logger: Optional[DiagnosticLogger] = None,
 ) -> List[str]:
-    """Censys certificates search for subdomains."""
-    if not censys_id or not censys_secret:
+    """Censys Platform v3 PAT search (preferred) with legacy v2 ID/Secret fallback."""
+    pat = (api_token or "").strip()
+    oid = (org_id or "").strip()
+    if not pat and (not censys_id or not censys_secret):
         return []
     hosts: Set[str] = set()
     try:
+        if pat:
+            headers = {
+                "Authorization": f"Bearer {pat}",
+                "Accept": "application/json",
+            }
+            params: Dict[str, str] = {}
+            if oid:
+                headers["X-Organization-ID"] = oid
+                params["organization_id"] = oid
+            r = http_request_with_retry(
+                "POST",
+                "https://api.platform.censys.io/v3/global/search/query",
+                headers=headers,
+                params=params or None,
+                json_body={"query": f'web.cert.names: "{domain}" or web.hostname: "{domain}"', "page_size": 100},
+                timeout=timeout,
+                retries=retries,
+                logger=logger,
+                source_name="Censys/v3",
+            )
+            if not r or r.status_code != 200:
+                if r is not None:
+                    hint = (
+                        "Censys Free tier blocks /v3/global/search/query; host lookup /v3/global/asset/host/{ip} or Starter+ with --censys-org-id required"
+                        if r.status_code == 403 else ""
+                    )
+                    print(COLORS.Fore.YELLOW + f"    [Censys/v3] {_format_api_error(r, hint)}")
+                return []
+            data = _safe_json(r, "Censys/v3", logger)
+            if isinstance(data, dict):
+                hits = (data.get("result") or {}).get("hits") or []
+                for hit in hits:
+                    for h in _parse_ct_names(_extract_censys_v3_hostnames(hit), domain, enforce_scope=True):
+                        hosts.add(h)
+            print(COLORS.Fore.CYAN + f"    [Censys/v3] {len(hosts)} subdomains")
+            return sorted(hosts)
+
         r = http_request_with_retry(
             "POST",
             "https://search.censys.io/api/v2/certificates/search",
@@ -693,7 +798,11 @@ def fetch_chaos(
         )
         if not r or r.status_code != 200:
             if r is not None:
-                print(COLORS.Fore.YELLOW + f"    [Chaos] HTTP {r.status_code}")
+                hint = (
+                    "invalid or expired PDCP API key (check cloud.projectdiscovery.io)"
+                    if r.status_code == 401 else ""
+                )
+                print(COLORS.Fore.YELLOW + f"    [Chaos] {_format_api_error(r, hint)}")
             return []
         data = _safe_json(r, "Chaos", logger)
         if isinstance(data, dict):
@@ -716,34 +825,184 @@ def fetch_zoomeye(
     retries: int = 2,
     logger: Optional[DiagnosticLogger] = None,
 ) -> List[str]:
-    """ZoomEye domain search."""
+    """ZoomEye API v2 domain search (`api.zoomeye.ai/v2/search` with base64 query)."""
     if not api_key:
         return []
     hosts: Set[str] = set()
     try:
+        q_b64 = base64.b64encode(f'domain="{domain}"'.encode("utf-8")).decode("ascii")
         r = http_request_with_retry(
-            "GET",
-            "https://api.zoomeye.org/domain/search",
-            headers={"API-KEY": api_key},
-            params={"q": domain, "type": 1, "page": 1},
+            "POST",
+            "https://api.zoomeye.ai/v2/search",
+            headers={"API-KEY": api_key, "Accept": "application/json"},
+            json_body={"qbase64": q_b64, "page": 1, "pagesize": 100},
             timeout=timeout,
             retries=retries,
             logger=logger,
-            source_name="ZoomEye",
+            source_name="ZoomEye/v2",
         )
         if not r or r.status_code != 200:
             if r is not None:
-                print(COLORS.Fore.YELLOW + f"    [ZoomEye] HTTP {r.status_code}")
+                hint = "verify ZoomEye v2 API key from zoomeye.ai/profile" if r.status_code in (401, 403) else ""
+                print(COLORS.Fore.YELLOW + f"    [ZoomEye/v2] {_format_api_error(r, hint)}")
             return []
-        data = _safe_json(r, "ZoomEye", logger)
+        data = _safe_json(r, "ZoomEye/v2", logger)
         if isinstance(data, dict):
-            for item in data.get("list") or []:
+            zcode = data.get("code")
+            if zcode is not None and zcode != 60000:
+                print(COLORS.Fore.YELLOW + f"    [ZoomEye/v2] API error {zcode}: {str(data.get('message') or '')[:120]}")
+                return []
+            for item in data.get("data") or []:
                 if not isinstance(item, dict):
                     continue
-                outcome = validate_and_normalize_domain(item.get("name") or "")
+                candidates: List[str] = []
+                dom_val = item.get("domain")
+                if isinstance(dom_val, str):
+                    candidates.append(dom_val)
+                elif isinstance(dom_val, list):
+                    candidates.extend(str(x) for x in dom_val if x)
+                if item.get("name"):
+                    candidates.append(str(item["name"]))
+                ssl_obj = item.get("ssl")
+                if isinstance(ssl_obj, dict):
+                    cn = ((ssl_obj.get("cert") or {}).get("subject") or {}).get("cn")
+                    if isinstance(cn, str) and cn:
+                        candidates.append(cn)
+                for cand in candidates:
+                    outcome = validate_and_normalize_domain(cand, allow_leading_wildcard_strip=True)
+                    if outcome.is_valid and is_in_scope(outcome.normalized, domain):
+                        hosts.add(outcome.normalized)
+        print(COLORS.Fore.CYAN + f"    [ZoomEye/v2] {len(hosts)} subdomains")
+    except Exception as exc:
+        print(COLORS.Fore.YELLOW + f"    [ZoomEye/v2] error: {exc}")
+    return sorted(hosts)
+
+
+def fetch_anubis_db(
+    domain: str,
+    *,
+    timeout: float = 15.0,
+    retries: int = 1,
+    logger: Optional[DiagnosticLogger] = None,
+) -> List[str]:
+    """Free unauthenticated Anubis-DB passive subdomain source (jldc.me)."""
+    try:
+        r = http_request_with_retry(
+            "GET",
+            f"https://jldc.me/anubis/subdomains/{url_quote(domain)}",
+            timeout=timeout,
+            retries=retries,
+            logger=logger,
+            source_name="Anubis-DB",
+        )
+        if not r or r.status_code != 200:
+            return []
+        data = _safe_json(r, "Anubis-DB", logger)
+        if not isinstance(data, list):
+            return []
+        hosts: Set[str] = set()
+        for entry in data:
+            outcome = validate_and_normalize_domain(str(entry or ""), allow_leading_wildcard_strip=True)
+            if outcome.is_valid and is_in_scope(outcome.normalized, domain):
+                hosts.add(outcome.normalized)
+        print(COLORS.Fore.CYAN + f"    [Anubis-DB] {len(hosts)} subdomains")
+        return sorted(hosts)
+    except Exception as exc:
+        if logger:
+            logger.debug(f"[Anubis-DB] error: {exc}")
+        return []
+
+
+def fetch_urlscan_subdomains(
+    domain: str,
+    api_key: Optional[str] = None,
+    *,
+    timeout: float = 20.0,
+    retries: int = 1,
+    logger: Optional[DiagnosticLogger] = None,
+) -> List[str]:
+    """URLScan.io passive search subdomain discovery (works free without key)."""
+    headers = {"API-Key": api_key} if api_key else {}
+    try:
+        r = http_request_with_retry(
+            "GET",
+            "https://urlscan.io/api/v1/search/",
+            params={"q": f"domain:{domain}", "size": "100"},
+            headers=headers,
+            timeout=timeout,
+            retries=retries,
+            logger=logger,
+            source_name="URLScan/DNS",
+        )
+        if not r or r.status_code != 200:
+            return []
+        data = _safe_json(r, "URLScan/DNS", logger)
+        if not isinstance(data, dict):
+            return []
+        hosts: Set[str] = set()
+        for item in data.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            for section in ("page", "task"):
+                sub_obj = item.get(section)
+                if not isinstance(sub_obj, dict):
+                    continue
+                cand = str(sub_obj.get("domain") or "").strip()
+                if not cand:
+                    continue
+                outcome = validate_and_normalize_domain(cand)
                 if outcome.is_valid and is_in_scope(outcome.normalized, domain):
                     hosts.add(outcome.normalized)
-        print(COLORS.Fore.CYAN + f"    [ZoomEye] {len(hosts)} subdomains")
+        print(COLORS.Fore.CYAN + f"    [URLScan/DNS] {len(hosts)} subdomains")
+        return sorted(hosts)
     except Exception as exc:
-        print(COLORS.Fore.YELLOW + f"    [ZoomEye] error: {exc}")
-    return sorted(hosts)
+        if logger:
+            logger.debug(f"[URLScan/DNS] error: {exc}")
+        return []
+
+
+def fetch_wayback_subdomains(
+    domain: str,
+    *,
+    timeout: float = 20.0,
+    retries: int = 1,
+    logger: Optional[DiagnosticLogger] = None,
+) -> List[str]:
+    """Extract unique in-scope subdomains passively from Wayback Machine CDX records."""
+    try:
+        r = http_request_with_retry(
+            "GET",
+            "https://web.archive.org/cdx/search/cdx",
+            params={
+                "url": f"*.{domain}/*",
+                "output": "json",
+                "fl": "original",
+                "collapse": "urlkey",
+                "limit": "1000",
+            },
+            timeout=timeout,
+            retries=retries,
+            logger=logger,
+            source_name="Wayback/DNS",
+        )
+        if not r or r.status_code != 200:
+            return []
+        data = _safe_json(r, "Wayback/DNS", logger)
+        if not isinstance(data, list) or len(data) < 2:
+            return []
+        hosts: Set[str] = set()
+        for row in data[1:]:
+            if not isinstance(row, list) or not row:
+                continue
+            h = extract_host(str(row[0] or ""))
+            if not h:
+                continue
+            outcome = validate_and_normalize_domain(h)
+            if outcome.is_valid and is_in_scope(outcome.normalized, domain):
+                hosts.add(outcome.normalized)
+        print(COLORS.Fore.CYAN + f"    [Wayback/DNS] {len(hosts)} subdomains")
+        return sorted(hosts)
+    except Exception as exc:
+        if logger:
+            logger.debug(f"[Wayback/DNS] error: {exc}")
+        return []

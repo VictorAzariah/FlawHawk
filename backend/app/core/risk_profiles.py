@@ -175,7 +175,7 @@ def summarize_risk_plan(
         "network": ["nmap", "protocol_probes(30+)", "cve_version_intel"] + (["sslscan/testssl", "ssh-audit", "smbclient/ldapsearch/showmount"] if prof.level != "low" else []),
         "web": ["httpx", "web_headers_tls", "js_ts_analyzer", "pathplunderer"] + (["nuclei", "katana", "kiterunner", "sqlmap/ghauri_safe", "wapiti"] if prof.level != "low" else ["nuclei(safe_tags)"]),
         "api": ["openapi_postman_wsdl_parser", "js_ts_analyzer", "api_top10_checks"] + (["kiterunner", "arjun", "nuclei", "offat"] if prof.level != "low" else []),
-        "redteam": ["endpointgalaxy_v4.3.0", "passive_ct_dns", "cloud_metadata"] + (["active_dns_wordlist", "kiterunner", "bloodhound_optional", "network_web_followup"] if prof.level != "low" else []),
+        "redteam": ["endpointgalaxy_v4.12.0", "passive_ct_dns", "cloud_metadata"] + (["active_dns_wordlist", "kiterunner", "bloodhound_optional", "network_web_followup"] if prof.level != "low" else []),
         "cloud": ["cloud_cname_enum", "metadata_only_checks"] + (["trivy", "lazys3_meta"] if prof.level != "low" else ["trivy_local"]),
     }.get(module, ["core_assessors"])
 

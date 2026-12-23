@@ -87,7 +87,7 @@ export function RedTeamPage({
         <div>
           <h1 className="text-xl font-semibold text-zinc-100">Red Team Reconnaissance &amp; Attack Surface Intel</h1>
           <p className="text-xs text-zinc-400">
-            9-Stage external attack surface inventory powered by bundled EndpointGalaxy v4.3.0, passive CT logs, cloud CNAME correlation, and strict asset review gating.
+            9-Stage external attack surface inventory powered by bundled EndpointGalaxy v4.12.0, passive CT logs, cloud CNAME correlation, and strict asset review gating.
           </p>
         </div>
         <ProjectProfileToolbar

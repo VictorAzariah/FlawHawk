@@ -46,14 +46,19 @@ API_KEY_DEFINITIONS: Dict[str, Tuple[str, str, str]] = {
     "fullhunt": ("--fullhunt-key", "FULLHUNT_API_KEY", "FullHunt.io"),
     "binaryedge": ("--binaryedge-key", "BINARYEDGE_API_KEY", "BinaryEdge"),
     "chaos": ("--chaos-key", "CHAOS_API_KEY", "ProjectDiscovery Chaos"),
-    "censys_id": ("--censys-id", "CENSYS_API_ID", "Censys API ID"),
-    "censys_secret": ("--censys-secret", "CENSYS_API_SECRET", "Censys API Secret"),
+    "censys_token": ("--censys-token", "CENSYS_API_TOKEN", "Censys Platform PAT"),
+    "censys_org_id": ("--censys-org-id", "CENSYS_ORG_ID", "Censys Organization ID"),
+    "censys_id": ("--censys-id", "CENSYS_API_ID", "Censys API ID (legacy v2)"),
+    "censys_secret": ("--censys-secret", "CENSYS_API_SECRET", "Censys API Secret (legacy v2)"),
     "zoomeye": ("--zoomeye-key", "ZOOMEYE_API_KEY", "ZoomEye"),
     "leakix": ("--leakix-key", "LEAKIX_API_KEY", "LeakIX"),
     "ipinfo": ("--ipinfo-token", "IPINFO_TOKEN", "IPinfo"),
+    "github": ("--github-token", "GITHUB_TOKEN", "GitHub"),
+    "gitlab": ("--gitlab-token", "GITLAB_TOKEN", "GitLab"),
+    "hunter": ("--hunter-key", "HUNTER_API_KEY", "Hunter.io"),
 }
 
-BUILTIN_WORDLIST: List[str] = [
+_BASE_BUILTIN_WORDLIST: List[str] = [
     "www", "mail", "ftp", "admin", "api", "dev", "stage", "staging", "test", "portal",
     "vpn", "remote", "app", "mobile", "cdn", "static", "assets", "images", "img", "media",
     "docs", "help", "support", "blog", "shop", "store", "beta", "alpha", "demo", "old",
@@ -115,6 +120,142 @@ BUILTIN_WORDLIST: List[str] = [
     "logistics", "warehouse", "shipping", "delivery2", "tracking", "fulfillment",
 ]
 
+# Extended high-signal enterprise, cloud, SaaS, DevOps, regional, and infra prefixes (~1,100+ total)
+_EXTENDED_WORDLIST: List[str] = [
+    # Core & Web infrastructure
+    "w3", "ww1", "ww2", "ww3", "web1", "web3", "web4", "webapp", "webapps", "site", "sites",
+    "home", "homepage", "landing", "main", "public", "ext", "external", "extranet", "dmz",
+    "edge1", "edge2", "lb1", "lb2", "loadbalancer", "haproxy", "nginx", "apache", "traefik",
+    "caddy", "envoy", "varnish", "fastly", "cloudflare", "akamai", "cloudfront", "cache",
+    "cache1", "cache2", "static1", "cdn1", "cdn3", "cdn-assets", "media1", "assets1", "files1",
+    "store1", "storage1", "storage2", "blob", "blobs", "objects", "object", "minio", "ceph",
+    "nas", "san", "backup1", "backups", "bak", "old-www", "legacy", "archive1", "vault1",
+    # Auth, Identity, Access & Admin
+    "sso1", "idp", "saml", "oidc", "oauth2", "keycloak", "okta", "auth0", "cognito", "pingfed",
+    "adfs", "radius", "tacacs", "kerberos", "cas", "duo", "mfa", "2fa", "totp", "passkey",
+    "signin", "signon", "sign-in", "signup", "register", "forgot", "reset", "recovery",
+    "pwd", "passwd", "manage", "management", "mgmt", "adm", "administrator", "sysadmin",
+    "root", "controlpanel", "cpanel", "whm", "plesk", "webmin", "cockpit", "portainer",
+    "rancher", "console1", "admin-portal", "admin-api", "staff", "employee", "employees",
+    "partner-portal", "vendor-portal", "client-portal", "customer-portal", "member", "members",
+    # APIs, Gateways & Microservices
+    "api1", "api-v1", "api-v2", "api-v3", "api-dev", "api-stage", "api-staging", "api-prod",
+    "api-test", "api-uat", "api-internal", "public-api", "private-api", "partner-api", "open-api",
+    "openapi-ui", "redoc", "graph", "gql", "graphiql", "playground-api", "ws1", "wss",
+    "websocket", "websockets", "grpc1", "rpc", "jsonrpc", "xmlrpc", "webhook", "webhooks",
+    "callback", "callbacks", "hooks", "events", "ingest", "telemetry", "collector", "beacon",
+    "metrics1", "stats1", "track", "tracker", "pixel", "analytics1", "bi", "tableau", "looker",
+    "metabase", "superset", "powerbi", "redash", "airflow", "prefect", "dagster", "dbt",
+    "spark", "hadoop", "hive", "presto", "trino", "flink", "snowflake", "bigquery", "redshift",
+    # Dev, QA, Staging & CI/CD
+    "dev1", "dev3", "dev-api", "dev-app", "dev-web", "dev-portal", "development", "develop",
+    "stage1", "stage2", "staging1", "staging2", "staging-api", "staging-app", "staging-web",
+    "qa1", "qa2", "qa-api", "qa-app", "uat1", "uat-api", "uat-app", "sit1", "perf", "load",
+    "stress", "benchmark", "mock", "sandbox1", "playground1", "demo1", "demo2", "trial",
+    "poc", "prototype", "beta1", "alpha1", "nightly", "canary1", "next", "v4", "v5", "v0",
+    "git1", "gitlab1", "gitea", "gogs", "bitbucket", "stash", "codecommit", "azuredevops",
+    "tfs", "jenkins1", "jenkins2", "ci1", "cd1", "runner", "runners", "actions", "build1",
+    "builder", "builds", "artifacts", "artifact", "packages", "pkg", "npm", "pypi", "maven",
+    "gradle", "nuget", "docker-registry", "registry1", "harbor", "acr", "ecr", "gcr", "ghcr",
+    "quay", "jfrog", "sonar1", "checkmarx", "snyk", "veracode", "fortify", "dependency",
+    "sentry1", "bugsnag", "rollbar", "crashlytics", "jaeger", "zipkin", "tempo", "loki",
+    "splunk", "graylog", "fluentd", "logstash", "kibana1", "opensearch", "elastic1",
+    # Cloud, Containers & Infra
+    "aws1", "s3-us", "s3-eu", "ec2", "ecs", "eks", "lambda", "cloudfront1", "route53",
+    "azure1", "aks", "az", "gcp1", "gke", "cloudrun", "k8s-api", "k8s-dash", "kube", "kube-api",
+    "openshift", "ocp", "nomad", "mesos", "swarm", "istio", "linkerd", "kong", "apigee",
+    "tyk", "mulesoft", "boomi", "workato", "n8n", "zapier", "temporal", "cadence",
+    "ansible1", "awx", "tower", "terraform1", "tfe", "pulumi", "vault1-ui", "consul1",
+    "vm", "vms", "esxi", "vcenter", "vsphere", "proxmox", "kvm", "xen", "ilo", "idrac",
+    "ipmi", "bmc", "oob", "kvm1", "hyperv", "citrix", "xenapp", "xendesktop", "horizon",
+    "vdi", "rdp", "rdweb", "ts", "terminal", "citrix1", "netscaler", "f5", "bigip",
+    # VPN, Network, Remote Access & Bastions
+    "vpn1", "vpn3", "vpn-us", "vpn-eu", "vpn-uk", "vpn-ap", "sslvpn", "openvpn", "wireguard",
+    "wg", "ipsec", "ikev2", "anyconnect", "cisco", "fortinet", "fortigate", "paloalto",
+    "globalprotect", "gp", "pulse", "juniper", "checkpoint", "sonicwall", "sophos", "meraki",
+    "bastion", "jump", "jumpbox", "jumphost", "ssh", "sftp", "scp", "ftps", "ftpes",
+    "fileserver", "webdav", "nextcloud", "owncloud", "sharepoint", "onedrive", "box", "dropbox",
+    "router", "gw", "gw1", "gw2", "nat", "bgp", "asn", "peering", "noc1", "speedtest",
+    "ntp", "ntp1", "ntp2", "time1", "syslog", "snmp", "netflow", "mrtg", "cacti", "librenms",
+    "observium", "prtg", "solarwinds", "icinga", "sensu", "uptime1", "pingdom", "statuspage",
+    # Mail & Messaging
+    "mail1", "mail3", "mail4", "mx1", "mx2", "mx3", "mx4", "smtp1", "smtp2", "relay",
+    "mailrelay", "outbound", "inbound", "pop3", "imap4", "exchange", "owa", "autodiscover",
+    "lyncdiscover", "sip", "sip1", "voip", "pbx", "asterisk", "freeswitch", "webrtc", "turn",
+    "stun", "xmpp", "jabber", "matrix", "mattermost", "rocketchat", "zulip", "irc",
+    "listserv", "lists", "mailman", "newsletter1", "marketing-mail", "bounce1", "track-mail",
+    "dmarc", "spf", "dkim", "mta-sts", "openpgpkey",
+    # DNS & Certificates
+    "ns3", "ns4", "ns5", "dns3", "dns4", "doh", "dot", "dnssec", "bind", "unbound",
+    "powerdns", "pdns", "coredns", "acme", "ca", "pki", "crl", "ocsp", "certs", "cert",
+    "tls", "ssl1", "letsencrypt", "vault-pki",
+    # Databases & Message Queues
+    "db1", "db2", "db3", "db-prod", "db-dev", "db-stage", "sql", "mssql", "mysql1", "mariadb",
+    "pg", "postgres", "postgresql", "pgadmin", "phpmyadmin", "pma", "adminer", "mongo",
+    "mongodb", "compass", "redis1", "redis-cluster", "memcached", "couchdb", "cassandra",
+    "clickhouse", "influx", "influxdb", "timescale", "neo4j", "dynamo", "cosmos", "rds",
+    "kafka1", "kafkaconnect", "schema-registry", "rabbitmq1", "amqp", "activemq", "nats",
+    "pulsar", "sqs", "sidekiq", "flower", "resque", "hangfire",
+    # Business Apps: CMS, CRM, ERP, HR, Finance, Support
+    "cms", "wp", "wordpress", "drupal", "joomla", "magento", "shopify", "woocommerce",
+    "prestashop", "opencart", "ghost", "strapi", "directus", "contentful", "sanity", "prismic",
+    "crm1", "salesforce", "hubspot", "zendesk", "freshdesk", "intercom", "helpscout", "kayako",
+    "osticket", "servicedesk", "jira1", "jira-servicedesk", "confluence1", "redmine", "youtrack",
+    "asana", "trello", "notion", "coda", "linear", "shortcut", "gitlab-pages", "pages",
+    "erp1", "sap", "netsuite", "odoo", "workday", "bamboohr", "greenhouse", "lever", "ashby",
+    "payroll", "benefits", "intranet1", "wiki1", "docs1", "manual", "manuals", "handbook",
+    "kb1", "faq1", "training1", "lms", "moodle", "canvas", "blackboard", "academy",
+    # E-commerce, Billing & Fintech
+    "shop1", "storefront", "catalog1", "inventory1", "cart1", "pay1", "payments", "payout",
+    "payouts", "stripe", "paypal", "adyen", "braintree", "billing1", "invoices", "subscriptions",
+    "wallet1", "wallets", "ledger", "treasury", "fx", "kyc", "aml", "fraud", "risk1",
+    "compliance1", "pci", "sox", "iso", "auditor", "legal1", "contracts", "esign1",
+    # Security, Bug Bounty & Testing
+    "sec1", "security1", "infosec", "appsec1", "netsec", "redteam", "blueteam", "purple",
+    "threat", "intel", "ti", "siem", "soar", "edr", "mdm", "uem", "intune", "jamf",
+    "kandji", "wsus", "sccm", "defender", "crowdstrike", "sentinelone", "bugbounty", "bounty",
+    "vdp", "disclosure", "pentest1", "scan", "scanner", "nessus", "qualys", "openvas",
+    "burp", "zap", "nuclei", "ctf1", "wargame",
+    # Mobile, IoT & Embedded
+    "m", "mobile1", "ios", "android", "apk", "ipa", "app1", "app2", "apps", "appstore",
+    "deeplink", "links", "go", "short", "url", "t", "bitly", "qr", "iot1", "mqtt",
+    "broker1", "ota", "telemetry1", "device", "devices", "sensor", "sensors", "edge-gw",
+    "firmware1", "fleet", "telematics", "scada", "ics", "plc",
+    # Regions, Envs & Numbered Servers
+    "us-east", "us-west", "us-central", "eu-west", "eu-central", "eu-north", "ap-south",
+    "ap-east", "ap-northeast", "ap-southeast", "ca-central", "sa-east", "me-south", "af-south",
+    "emea", "apac", "latam", "na", "nam", "uk1", "de1", "fr1", "nl", "ch", "se", "no",
+    "fi", "dk", "pl", "es", "it", "pt", "ie", "sg1", "jp1", "kr", "tw", "hk", "id",
+    "my", "th", "vn", "ph", "nz", "ae", "sa", "za", "mx", "ar", "cl", "co",
+    "dc1", "dc2", "dc3", "nyc", "iad", "ord", "dfw", "lax", "sfo", "sea", "atl", "mia",
+    "lon", "lhr", "fra", "ams", "par", "cdg", "sin", "hnd", "nrt", "syd", "yyz", "bom",
+    "srv1", "srv2", "srv3", "srv4", "host1", "host2", "node1", "node2", "node3", "node4",
+    "box1", "box2", "vm1", "vm2", "pod1", "pod2", "app01", "app02", "web01", "web02",
+    "db01", "db02", "api01", "api02", "mail01", "mail02", "ns01", "ns02", "dc01", "dc02",
+    "vpn01", "vpn02", "fw1", "fw2", "lb01", "lb02", "proxy01", "gw01", "gw02",
+    # Common Business Function Portals
+    "investor", "investors", "shareholders", "media-center", "newsroom", "pressroom",
+    "blog1", "community1", "forum1", "support1", "helpcenter", "feedback", "ideas",
+    "roadmap", "status-api", "partner", "affiliate", "reseller1", "marketplace1", "store-api",
+    "affiliate-api", "developer1", "devportal", "sandbox-api", "docs-api", "sdk-docs",
+    "download1", "downloads1", "releases", "repo1", "mirrors", "mirror", "dist", "cdn-eu",
+    "cdn-us", "cdn-ap", "uploads1", "static-assets", "media-assets", "img1", "video1",
+    "live1", "stream1", "vod", "hls", "rtmp", "studio1", "chat1", "bot", "bots", "ai",
+    "llm", "ml", "inference", "vector", "rag", "agent", "agents", "copilot", "assistant",
+    "search1", "solr", "algolia", "meilisearch", "typesense", "autocomplete", "suggest",
+    "geo", "maps", "location", "weather", "translate", "ocr", "pdf", "export", "import",
+    "reports1", "dashboard1", "dash", "overview", "home1", "welcome", "start", "launch",
+    "promo", "campaign", "campaigns", "ads", "adserver", "offers", "deals", "loyalty",
+    "rewards", "referral", "referrals", "invite", "invites", "join", "apply", "careers1",
+    "jobs1", "alumni", "interns", "board", "exec", "leadership", "ethics", "whistleblower",
+    "hotline", "sustainability", "esg", "charity", "foundation", "labs1", "research1",
+    "innovation1", "ventures", "corp1", "corporate", "hq", "branch", "regional", "global1",
+    "internal-api", "internal-app", "intranet-old", "legacy-api", "legacy-app", "v1-api",
+    "v2-api", "rest-api", "graphql-api", "admin-v2", "cms-admin", "portal-admin", "ops-admin",
+]
+
+BUILTIN_WORDLIST: List[str] = list(dict.fromkeys(_BASE_BUILTIN_WORDLIST + _EXTENDED_WORDLIST))
+
 SENSITIVE_KEYWORDS = [
     ".env", "wp-config", "config.php", ".git", "id_rsa", "web.config", "backup",
     ".sql", ".zip", "pass", "cred", "credentials", "password", "passwd", "shadow",
@@ -138,17 +279,26 @@ def resolve_api_keys(args) -> Dict[str, str]:
         "fullhunt": "fullhunt_key",
         "binaryedge": "binaryedge_key",
         "chaos": "chaos_key",
+        "censys_token": "censys_token",
+        "censys_org_id": "censys_org_id",
         "censys_id": "censys_id",
         "censys_secret": "censys_secret",
         "zoomeye": "zoomeye_key",
         "leakix": "leakix_key",
         "ipinfo": "ipinfo_token",
+        "github": "github_token",
+        "gitlab": "gitlab_token",
+        "hunter": "hunter_key",
     }
     keys: Dict[str, str] = {}
     for key_name, (_, env_name, _) in API_KEY_DEFINITIONS.items():
         attr_name = attr_map[key_name]
         cli_val = getattr(args, attr_name, "") if args is not None else ""
         keys[key_name] = (cli_val or os.getenv(env_name, "") or "").strip()
+    if not keys.get("censys_token"):
+        keys["censys_token"] = (os.getenv("CENSYS_PAT", "") or os.getenv("CENSYS_PERSONAL_ACCESS_TOKEN", "")).strip()
+    if not keys.get("censys_org_id"):
+        keys["censys_org_id"] = (os.getenv("CENSYS_ORGANIZATION_ID", "") or "").strip()
     return keys
 
 

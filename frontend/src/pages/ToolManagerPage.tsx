@@ -151,7 +151,7 @@ export function ToolManagerPage({
             <div className="bg-[#0A0A0A] border border-zinc-800/90 rounded-lg p-4 space-y-1.5">
               <h2 className="text-sm font-semibold text-zinc-100">Built-in Core Engines</h2>
               <div className="text-zinc-400">
-                ScopeEngine, 30+ Protocol NetworkAssessor, All-Port WebAssessor, ApiAssessor, JS/TS Analyzer, PathPlunderer v4.3, EndpointGalaxy v4.3.0, Deterministic Severity Engine, HTML/DOCX/PDF Reports.
+                ScopeEngine, 30+ Protocol NetworkAssessor, All-Port WebAssessor, ApiAssessor, JS/TS Analyzer, PathPlunderer v4.3, EndpointGalaxy v4.12.0, Deterministic Severity Engine, HTML/DOCX/PDF Reports.
               </div>
             </div>
           </div>

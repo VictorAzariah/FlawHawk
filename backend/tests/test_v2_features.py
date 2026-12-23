@@ -10,7 +10,7 @@ FlawHawk 2.0 Comprehensive Feature Test Matrix:
 - Burp Suite Capabilities & Persisted HTTP History
 - Local AI Only Privacy Mode & Redaction (+ live Ollama test if daemon running)
 - 20-Field Module-Scoped Reports (HTML/DOCX/PDF), Historical Scan Diff & Scheduled Scans
-- PathPlunderer v4.3 & EndpointGalaxy v4.3.0 Integration
+- PathPlunderer v4.3 & EndpointGalaxy v4.12.0 Integration
 """
 
 from __future__ import annotations
@@ -487,7 +487,7 @@ def test_scan_diff_schedules_pathplunderer_and_endpointgalaxy(tmp_path):
         assert toggled["enabled"] is False
         assert client.delete(f"/api/schedules/{sch['id']}").status_code == 200
 
-        # PathPlunderer v4.3 modules & EndpointGalaxy v4.3.0
+        # PathPlunderer v4.3 modules & EndpointGalaxy v4.12.0
         import pathplunderer.modes.fuzz as _pp_fuzz
         import pathplunderer.modes.xmlrpc as _pp_xmlrpc
 
