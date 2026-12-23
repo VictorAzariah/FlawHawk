@@ -511,7 +511,7 @@ export function CommandPreviewPanel({
           <option value="testssl">testssl.sh</option>
           <option value="sqlmap">SQLMap (Non-Destructive)</option>
           <option value="ghauri">Ghauri (SQLi Engine)</option>
-          <option value="kiterunner">Kiterunner (routes.kite)</option>
+          <option value="kiterunner">Kiterunner (routes-small / routes-large)</option>
           <option value="arjun">Arjun (Parameters)</option>
           <option value="schemathesis">Schemathesis (OpenAPI Audit)</option>
           <option value="pynt">Pynt (API Security)</option>

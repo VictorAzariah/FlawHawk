@@ -116,11 +116,10 @@ export function BruteForcePage({
             </select>
           </div>
           <div>
-            <label className="block text-zinc-400 mb-1">Bundled Wordlist (<code>common.txt</code> or <code>routes.kite</code>)</label>
+            <label className="block text-zinc-400 mb-1">Bundled Wordlist (<code>common.txt</code> or Kiterunner <code>.kite</code>)</label>
             <div className="flex gap-1.5">
               <input value={bfWordlist} onChange={(e) => setBfWordlist(e.target.value)} className="flex-1 p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100" />
               <button type="button" onClick={() => setBfWordlist('common.txt')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-zinc-300">common.txt</button>
-              <button type="button" onClick={() => setBfWordlist('routes.kite')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-cyan-300">routes.kite</button>
               <button type="button" onClick={() => setBfWordlist('routes-small.kite')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-cyan-300">routes-small.kite</button>
               <button type="button" onClick={() => setBfWordlist('routes-large.kite')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-violet-300">routes-large.kite</button>
             </div>

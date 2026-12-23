@@ -185,7 +185,7 @@ export function ApiAssessmentPage({
         <div className="flex flex-wrap items-center gap-4 text-zinc-300">
           <label className="flex items-center gap-1.5">
             <input type="checkbox" checked={runKiterunner} onChange={(e) => setRunKiterunner(e.target.checked)} />
-            Kiterunner (<code className="text-cyan-300">routes.kite</code> bundled)
+            Kiterunner (<code className="text-cyan-300">routes-small.kite</code> / <code className="text-violet-300">routes-large.kite</code>)
           </label>
           <label className="flex items-center gap-1.5">
             <input type="checkbox" checked={runJsDiscovery} onChange={(e) => setRunJsDiscovery(e.target.checked)} />
@@ -221,15 +221,15 @@ export function ApiAssessmentPage({
         </div>
 
         <div>
-          <label className="block text-zinc-400 mb-1">Optional Kiterunner / API Wordlist Override (Defaults to bundled <code>wordlists/kiterunner/routes.kite</code>)</label>
+          <label className="block text-zinc-400 mb-1">Optional Kiterunner / API Wordlist Override (Defaults to bundled <code>wordlists/kiterunner/routes-small.kite</code>)</label>
           <div className="flex flex-wrap gap-2">
             <input
               value={customWordlist}
               onChange={(e) => setCustomWordlist(e.target.value)}
-              placeholder="Leave empty for bundled routes.kite (or pick routes-small / routes-large)"
+              placeholder="Leave empty for bundled routes-small.kite (or select routes-large.kite)"
               className="flex-1 min-w-[220px] p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100"
             />
-            {['routes.kite', 'routes-small.kite', 'routes-large.kite'].map((wl) => (
+            {['routes-small.kite', 'routes-large.kite'].map((wl) => (
               <button
                 key={wl}
                 type="button"

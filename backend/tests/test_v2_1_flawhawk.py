@@ -278,10 +278,15 @@ def test_kiterunner_routes_kite_and_api_tools_and_gcloud(api_client):
     assert DEFAULT_KITERUNNER_ROUTES.is_file()
     assert DEFAULT_KITERUNNER_ROUTES.stat().st_size > 1_000_000
     assert (KITERUNNER_WORDLISTS_DIR / "routes-small.kite").is_file()
+    assert (KITERUNNER_WORDLISTS_DIR / "routes-large.kite").is_file()
+    assert not (KITERUNNER_WORDLISTS_DIR / "routes.kite").exists()
+    assert not (KITERUNNER_WORDLISTS_DIR / "routes-small.kite.tar.gz").exists()
+    assert not (KITERUNNER_WORDLISTS_DIR / "routes-large.kite.tar.gz").exists()
 
     listed = [w["name"] for w in list_available_wordlists()]
-    assert "routes.kite" in listed
-    assert default_api_wordlist(prefer_kite=True).endswith("routes.kite")
+    assert "routes-small.kite" in listed
+    assert "routes-large.kite" in listed
+    assert default_api_wordlist(prefer_kite=True).endswith("routes-small.kite")
 
     tools_resp = client.get("/api/tools").json()
     names = {t["name"] for t in tools_resp["tools"]}

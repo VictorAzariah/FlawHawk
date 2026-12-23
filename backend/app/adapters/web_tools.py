@@ -83,9 +83,9 @@ TOOL_COMMAND_PRESETS: Dict[str, List[Dict[str, Any]]] = {
         {"id": "wayback", "label": "Wayback Archive (-wayback)", "description": "Include known archive endpoints alongside crawl", "options": {"depth": 2, "rate_limit_rps": 3}, "extra_args": ["-known-files", "all"]},
     ],
     "kiterunner": [
-        {"id": "light", "label": "Light (routes.kite @ 1 conn)", "description": "Conservative Kiterunner API probe using bundled routes.kite", "options": {"rate_limit_rps": 2}, "extra_args": ["-x", "1"]},
-        {"id": "normal", "label": "Normal (routes.kite Standard)", "description": "Bundled `routes.kite` discovery at balanced concurrency", "options": {"rate_limit_rps": 4}, "extra_args": ["-x", "2"]},
-        {"id": "aggressive", "label": "Aggressive (Full routes.kite)", "description": "Higher bounded route throughput against scoped APIs", "options": {"rate_limit_rps": 8}, "extra_args": ["-x", "4", "--timeout", "10s"]},
+        {"id": "light", "label": "Light (routes-small.kite @ 1 conn)", "description": "Conservative Kiterunner API probe using bundled routes-small.kite", "options": {"rate_limit_rps": 2}, "extra_args": ["-x", "1"]},
+        {"id": "normal", "label": "Normal (routes-small.kite Standard)", "description": "Bundled `routes-small.kite` discovery at balanced concurrency", "options": {"rate_limit_rps": 4}, "extra_args": ["-x", "2"]},
+        {"id": "aggressive", "label": "Aggressive (routes-large.kite)", "description": "Higher bounded route throughput using bundled `routes-large.kite`", "options": {"rate_limit_rps": 8, "wordlist": "wordlists/kiterunner/routes-large.kite"}, "extra_args": ["-x", "4", "--timeout", "10s"]},
     ],
     "prowler": [
         {"id": "light", "label": "Light (IaC Critical/High)", "description": "Local Terraform/Dockerfile/K8s scan filtered to critical/high via Trivy backend", "options": {"provider": "iac", "severity": ["critical", "high"]}, "extra_args": []},
@@ -314,7 +314,7 @@ def build_validated_custom_command(tool: str, target: str, options: Dict[str, An
     elif tool == "kiterunner":
         from app.adapters.kiterunner_adapter import build_safe_kiterunner_command, find_kiterunner
         b = find_kiterunner() or "kr"
-        kr_wl = str(eff_opts.get("wordlist") or default_api_wordlist(prefer_kite=True) or "wordlists/kiterunner/routes.kite")
+        kr_wl = str(eff_opts.get("wordlist") or default_api_wordlist(prefer_kite=True) or "wordlists/kiterunner/routes-small.kite")
         args = build_safe_kiterunner_command(b, t, kr_wl, max_conn_per_host=4 if preset_id == "aggressive" else 2)
     elif tool == "arjun":
         args = ["arjun", "-u", t, "-t", "4" if preset_id == "aggressive" else "2", "--rate-limit", str(int(min(rate, 5))), "-oJ", "arjun.json"]

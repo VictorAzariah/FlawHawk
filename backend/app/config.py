@@ -59,7 +59,7 @@ WORDLISTS_DIR = _resolve_resource_dir("FLAWHAWK_WORDLISTS_DIR", "CYBERRECONIX_WO
 PATHPLUNDERER_WORDLISTS_DIR = WORDLISTS_DIR / "pathplunderer"
 KITERUNNER_WORDLISTS_DIR = WORDLISTS_DIR / "kiterunner"
 DEFAULT_PATHPLUNDERER_COMMON = PATHPLUNDERER_WORDLISTS_DIR / "common.txt"
-DEFAULT_KITERUNNER_ROUTES = KITERUNNER_WORDLISTS_DIR / "routes.kite"
+DEFAULT_KITERUNNER_ROUTES = KITERUNNER_WORDLISTS_DIR / "routes-small.kite"
 DEFAULT_SAFE_WORDLIST = WORDLISTS_DIR / "common_paths_safe.txt"
 
 # Ensure bundled PathPlunderer and EndpointGalaxy packages are importable in direct Python / source mode
