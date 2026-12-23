@@ -130,11 +130,11 @@ def celery_nmap_scan(
 
 
 @celery_app.task(name="flawhawk.cloud.run_trivy_scan")
-def celery_cloud_trivy(project_id: str, target_type: str, target: str) -> Dict[str, Any]:
+def celery_cloud_trivy(project_id: str, target_type: str, target: str, extra_args: list[str] | None = None) -> Dict[str, Any]:
     from app.container import AppContainer
 
     container = AppContainer(recover_stale=False)
-    res = asyncio.run(container.orchestrator.cloud_assessor.run_trivy_assessment(None, target_type, target))
+    res = asyncio.run(container.orchestrator.cloud_assessor.run_trivy_assessment(None, target_type, target, extra_args=extra_args))
     recs = []
     for r in res.get("records") or []:
         recs.append({
@@ -160,6 +160,7 @@ def celery_cloud_prowler(
     compliance: str = "",
     aws_profile: str = "",
     gcp_project_id: str = "",
+    extra_args: list[str] | None = None,
 ) -> Dict[str, Any]:
     from app.adapters.prowler_adapter import ProwlerAdapter
 
@@ -176,6 +177,7 @@ def celery_cloud_prowler(
             compliance=compliance,
             aws_profile=aws_profile,
             gcp_project_id=gcp_project_id,
+            extra_args=extra_args,
         )
     )
     return {
@@ -262,6 +264,7 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
                 target,
                 depth=int(kw.get("depth", 2)),
                 rate_limit_rps=float(kw.get("rate_limit_rps", 2.0)),
+                extra_args=kw.get("extra_args"),
             )
         )
         ex = out.pop("execution", None)
@@ -276,7 +279,7 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
         ad = WapitiAdapter()
         if not ad.is_available():
             return {"installed": False, "findings": []}
-        res, wf = asyncio.run(ad.scan_target(None, target, approve_intrusive=False))
+        res, wf = asyncio.run(ad.scan_target(None, target, approve_intrusive=False, extra_args=kw.get("extra_args")))
         return {
             "installed": True,
             "exit_code": res.exit_code,

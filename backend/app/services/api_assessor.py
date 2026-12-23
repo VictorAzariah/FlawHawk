@@ -230,6 +230,7 @@ class ApiAssessor:
         proxy_url: str = "",
         wordlist_path: Optional[str] = None,
         custom_wordlist: Optional[str] = None,
+        custom_tool_args: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         parsed = urlparse(base_url)
         host = parsed.hostname or base_url
@@ -319,6 +320,8 @@ class ApiAssessor:
         # 5. Kiterunner / safe route discovery
         eff_wordlist = custom_wordlist or wordlist_path
         if run_kiterunner:
+            from app.adapters.base import sanitize_extra_cli_args
+            kr_extra = sanitize_extra_cli_args(str((custom_tool_args or {}).get("kiterunner") or ""))
             kr_res = await self.kiterunner.discover_routes(
                 ctx,
                 self.rate_governor,
@@ -326,6 +329,7 @@ class ApiAssessor:
                 custom_wordlist=eff_wordlist,
                 rate_limit_rps=rate_limit_rps,
                 proxy_url=proxy_url,
+                extra_args=kr_extra or None,
             )
             for dep in kr_res.get("endpoints") or []:
                 endpoints.setdefault((dep.method, dep.url), {

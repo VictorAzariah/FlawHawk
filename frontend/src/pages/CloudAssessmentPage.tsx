@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Cloud, HelpCircle, Play } from 'lucide-react'
 import { api } from '../api/client'
-import { CommandPreviewPanel, NoProjectBanner, PreScanChecklistPanel, ProjectProfileToolbar, RiskSelectorPanel } from '../components/AssessmentWidgets'
+import { CommandPreviewPanel, NoProjectBanner, PreScanChecklistPanel, ProjectProfileToolbar, RiskSelectorPanel, ToolPresetOverrideBox } from '../components/AssessmentWidgets'
 import type { RiskLevel } from '../types'
 
 export function CloudAssessmentPage({
@@ -30,6 +30,7 @@ export function CloudAssessmentPage({
   const [approveLiveProwler, setApproveLiveProwler] = useState(false)
   const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
+  const [customToolArgs, setCustomToolArgs] = useState<Record<string, string>>({})
   const [err, setErr] = useState('')
 
   return (
@@ -187,6 +188,15 @@ export function CloudAssessmentPage({
           )}
         </div>
 
+        <ToolPresetOverrideBox
+          tools={['cloud_enum', 'lazys3', 'trivy', ...(runProwler ? ['prowler'] : []), 'gcloud']}
+          selectedProjectId={selectedProjectId}
+          defaultTarget={runProwler && prowlerProvider === 'iac' ? prowlerTarget || '/app/docker' : cloudDomains.split(/[\s,]+/)[0] || '/app/docker'}
+          customToolArgs={customToolArgs}
+          onChangeCustomToolArgs={setCustomToolArgs}
+          onOpenHelp={onOpenHelp}
+        />
+
         <button
           onClick={async () => {
             setErr('')
@@ -207,6 +217,7 @@ export function CloudAssessmentPage({
                 approve_live_cloud_prowler: approveLiveProwler,
                 risk_level: riskLevel,
                 approve_high_risk_intrusive: approveHighRisk,
+                custom_tool_args: customToolArgs,
               })
               onLaunched()
             } catch (e) {

@@ -127,10 +127,11 @@ def build_safe_gobuster_command(
     *,
     rate_limit_rps: float = 2.0,
     threads: int = 2,
+    extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     safe_threads = max(1, min(int(threads), 4))
     delay_ms = max(100, int((1.0 / max(0.2, rate_limit_rps)) * 1000 * safe_threads))
-    return [
+    args = [
         gobuster_bin,
         "dir",
         "-u",
@@ -144,6 +145,10 @@ def build_safe_gobuster_command(
         "--no-progress",
         "-q",
     ]
+    if extra_args:
+        from app.adapters.base import sanitize_extra_cli_args
+        args.extend(sanitize_extra_cli_args(extra_args))
+    return args
 
 
 def build_safe_feroxbuster_command(
@@ -153,10 +158,11 @@ def build_safe_feroxbuster_command(
     *,
     rate_limit_rps: float = 2.0,
     threads: int = 2,
+    extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     safe_rps = max(1, min(int(round(rate_limit_rps)), 10))
     safe_threads = max(1, min(int(threads), 4))
-    return [
+    args = [
         ferox_bin,
         "-u",
         target_url,
@@ -170,6 +176,10 @@ def build_safe_feroxbuster_command(
         "--silent",
         "--json",
     ]
+    if extra_args:
+        from app.adapters.base import sanitize_extra_cli_args
+        args.extend(sanitize_extra_cli_args(extra_args))
+    return args
 
 
 class BuiltinSafeDirectoryScanner:
@@ -419,6 +429,7 @@ class DirectoryDiscoveryService:
         threads: int = 2,
         proxy_url: str = "",
         custom_paths: Optional[Dict[str, str]] = None,
+        custom_tool_args: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         wl_info = detect_common_wordlist(custom_wordlist)
         wordlist_path = wl_info.get("path")
@@ -463,8 +474,10 @@ class DirectoryDiscoveryService:
                     attempts.append({"tool": "gobuster", "status": "unavailable", "detail": "Gobuster not installed"})
                     continue
                 try:
+                    from app.adapters.base import sanitize_extra_cli_args
+                    gb_extra = sanitize_extra_cli_args(str((custom_tool_args or {}).get("gobuster") or ""))
                     with tempfile.TemporaryDirectory(prefix="flawhawk_gb_") as tmpdir:
-                        args = build_safe_gobuster_command(bin_path, base_url, wordlist_path, rate_limit_rps=rate_limit_rps, threads=threads)
+                        args = build_safe_gobuster_command(bin_path, base_url, wordlist_path, rate_limit_rps=rate_limit_rps, threads=threads, extra_args=gb_extra or None)
                         ver = (await probe_version(bin_path, ["--version"])) or "unknown"
                         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=300.0, tool_version=ver)
                         if res.exit_code == 0:
@@ -481,8 +494,10 @@ class DirectoryDiscoveryService:
                     attempts.append({"tool": "feroxbuster", "status": "unavailable", "detail": "Feroxbuster not installed"})
                     continue
                 try:
+                    from app.adapters.base import sanitize_extra_cli_args
+                    fx_extra = sanitize_extra_cli_args(str((custom_tool_args or {}).get("feroxbuster") or ""))
                     with tempfile.TemporaryDirectory(prefix="flawhawk_fx_") as tmpdir:
-                        args = build_safe_feroxbuster_command(bin_path, base_url, wordlist_path, rate_limit_rps=rate_limit_rps, threads=threads)
+                        args = build_safe_feroxbuster_command(bin_path, base_url, wordlist_path, rate_limit_rps=rate_limit_rps, threads=threads, extra_args=fx_extra or None)
                         ver = (await probe_version(bin_path, ["--version"])) or "unknown"
                         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=300.0, tool_version=ver)
                         if res.exit_code == 0:

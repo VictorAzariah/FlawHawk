@@ -125,7 +125,7 @@ Dedicated module supporting **OpenAPI/Swagger**, **Postman**, and **WSDL** impor
 | Tool | Role in FlawHawk | Runtime / Policy |
 | --- | --- | --- |
 | `offat` | OWASP API Security analyzer (offline spec inspection & approved live checks) | `worker-web` & native/WSL |
-| `kiterunner` (`kr`) | Contextual API route discovery using bundled `routes.kite` & `routes-small.kite` | `worker-web` (`1.0.2`) & native/WSL (built-in fallback) |
+| `kiterunner` (`kr`) | Contextual API route discovery using bundled `routes.kite`, `routes-small.kite` (+ `.tar.gz`), & compressed `routes-large.kite.tar.gz` (auto-extracted on demand) | `worker-web` (`1.0.2`) & native/WSL (built-in fallback) |
 | `arjun` | HTTP/API query & JSON parameter discovery | Native/WSL (`pip` install) |
 | `schemathesis` | Property-based OpenAPI & GraphQL conformance / 5xx check | Native/WSL |
 | `pynt` | Postman/OpenAPI collection security runner | Isolated `.venv_pynt` / `/opt/pynt-venv` (requires Docker socket if run in-container) |
@@ -187,7 +187,7 @@ Every assessment module (`Network`, `Web`, `API`, `Red Team`, `Cloud`, and sched
 | --- | --- | --- | --- |
 | **Operational Impact** | Very low passive-first checks | Standard authorized VAPT depth | Elevated concurrency & expanded checks |
 | **Nmap Timing / Rate** | `-T2`, `10 pps` (top `1000` ports) | `-T3`, `25 pps` (top `1000` ports) | `-T3`, `50 pps` (top `5000` ports) |
-| **Nmap NSE Scripts** | `default and safe and not (brute or exploit or dos or intrusive)` | `default,safe,vuln and not (dos or exploit or brute or intrusive)` | `default,discovery,safe,version,vuln and not (dos or exploit or brute)` |
+| **Nmap NSE Scripts** | `default and safe and not (dos or exploit or brute)` | `default,safe,vuln and not (dos or exploit or brute)` | `default,discovery,safe,version,vuln and not (dos or exploit or brute)` |
 | **Nuclei Mode** | `safe_tags` (`misconfig`, `exposure`, `ssl`, `tls`, `tech`) | `default_target_safe_filtered` (equivalent to `nuclei -u <target>`) | `intensive_non_dos` (all default non-DoS templates) |
 | **Nuclei Excluded Tags** | `dos`, `fuzz`, `intrusive`, `exploit`, `bruteforce`, `brute-force`, `sqli`, `rce`, `xss` | `dos`, `exploit`, `bruteforce`, `brute-force`, `fuzz` | `dos`, `exploit`, `bruteforce`, `brute-force` |
 | **Nuclei Rate / Conc.** | `1 req/s`, conc `2` | `3 req/s`, conc `4` | `6 req/s`, conc `6` |

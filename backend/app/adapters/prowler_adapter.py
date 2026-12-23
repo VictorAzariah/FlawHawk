@@ -88,6 +88,7 @@ def build_prowler_command(
     output_filename: str = "flawhawk_prowler",
     aws_profile: str = "",
     gcp_project_id: str = "",
+    extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     prov = (provider or "iac").strip().lower()
     if prov not in SUPPORTED_PROWLER_PROVIDERS:
@@ -124,6 +125,9 @@ def build_prowler_command(
     if output_dir:
         args.extend(["-o", output_dir])
     args.extend(["-F", output_filename, "-M", "json-ocsf", "--no-banner", "--ignore-exit-code-3"])
+    if extra_args:
+        from app.adapters.base import sanitize_extra_cli_args
+        args.extend(sanitize_extra_cli_args(extra_args))
     return args
 
 
@@ -270,6 +274,7 @@ class ProwlerAdapter:
         aws_profile: str = "",
         gcp_project_id: str = "",
         timeout_sec: float = 420.0,
+        extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[ProwlerFindingRecord]]:
         if not self.binary:
             raise FileNotFoundError("Prowler is not installed on this host.")
@@ -287,6 +292,7 @@ class ProwlerAdapter:
                 output_filename="flawhawk_prowler",
                 aws_profile=aws_profile,
                 gcp_project_id=gcp_project_id,
+                extra_args=extra_args,
             )
             env_overrides = {"NO_COLOR": "1", "TERM": "dumb"}
             res = await run_managed_subprocess(

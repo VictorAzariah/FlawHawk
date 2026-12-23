@@ -253,7 +253,7 @@ def build_validated_custom_command(tool: str, target: str, options: Dict[str, An
     elif tool == "pathplunderer":
         b = find_pathplunderer() or "pathplunderer"
         args = build_safe_pathplunderer_command(b, t, wl, "pp_out.txt", rate_limit_rps=min(rate, 10.0), threads=min(int(eff_opts.get("threads", 2)), 4))
-    elif tool == "endpointgalaxy":
+    elif tool in ("endpointgalaxy", "endpoint_galaxy"):
         b = find_endpoint_galaxy() or "endpointgalaxy"
         args = build_passive_endpoint_galaxy_command(b, t, str(eff_opts.get("company", "")))
     elif tool == "trivy":
@@ -330,11 +330,39 @@ def build_validated_custom_command(tool: str, target: str, options: Dict[str, An
         from app.adapters.bloodhound_adapter import build_safe_bloodhound_python_command, find_bloodhound_python
         b = find_bloodhound_python() or "bloodhound-python"
         args = build_safe_bloodhound_python_command(b, domain=t, collection_methods=str(eff_opts.get("collection_methods") or "DCOnly"), output_dir=".")
+    elif tool == "amass":
+        args = ["amass", "enum", "-passive", "-d", t]
+    elif tool == "smbclient":
+        args = ["smbclient", "-N", "-L", f"//{t}"]
+    elif tool == "rpcclient":
+        args = ["rpcclient", "-U", "", "-N", t, "-c", "srvinfo"]
+    elif tool == "ldapsearch":
+        args = ["ldapsearch", "-x", "-H", f"ldap://{t}", "-s", "base", "-b", ""]
+    elif tool == "snmpwalk":
+        args = ["snmpwalk", "-v2c", "-c", "<explicit-community>", t]
+    elif tool == "showmount":
+        args = ["showmount", "-e", t]
+    elif tool == "rpcinfo":
+        args = ["rpcinfo", "-p", t]
+    elif tool == "netexec":
+        args = ["nxc", "smb", t]
+    elif tool == "enum4linux_ng":
+        args = ["enum4linux-ng", "-A", t]
+    elif tool == "cloud_enum":
+        args = ["cloud_enum", "-k", t, "--disable-brute"]
+    elif tool == "lazys3":
+        args = ["lazys3-metadata-check", t]
+    elif tool == "wpscan":
+        args = ["wpscan", "--url", t, "--no-update", "--enumerate", "vp"]
     else:
         raise ValueError(f"Unsupported tool: {tool}")
 
     if combined_extra:
         args.extend(combined_extra)
+
+    if tool == "nmap":
+        from app.adapters.nmap_adapter import validate_nmap_args
+        validate_nmap_args(args)
 
     return {
         "tool": tool,

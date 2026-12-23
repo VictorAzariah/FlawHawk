@@ -32,11 +32,11 @@ def test_nmap_command_builders_and_xml_parser():
 
     svc_cmd = build_service_enum_command("nmap", "127.0.0.1", [80, 443])
     assert "-sV" in svc_cmd and "-sC" in svc_cmd
-    assert "default,safe,vuln and not (dos or exploit or brute or intrusive)" in " ".join(svc_cmd)
+    assert "default,safe,vuln and not (dos or exploit or brute)" in " ".join(svc_cmd)
     assert "-T3" in svc_cmd and "--max-rate" in svc_cmd and "25" in svc_cmd
 
     svc_low = build_service_enum_command("nmap", "127.0.0.1", [80, 443], risk_level="low")
-    assert "not (brute or exploit or dos or intrusive)" in " ".join(svc_low)
+    assert "default and safe and not (dos or exploit or brute)" in " ".join(svc_low)
 
     with pytest.raises(UnsafeArgumentError):
         validate_nmap_args(["nmap", "--script", "exploit", "127.0.0.1"])

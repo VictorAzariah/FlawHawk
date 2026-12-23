@@ -126,6 +126,8 @@ class CloudAssessor:
         target_type: str,
         target: str,
         custom_trivy_path: Optional[str] = None,
+        *,
+        extra_args: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         from app.adapters.trivy_adapter import TrivyFindingRecord
         from app.config import REDIS_URL
@@ -141,6 +143,7 @@ class CloudAssessor:
                     remote = await asyncio.to_thread(
                         lambda: celery_cloud_trivy.apply_async(
                             args=("distributed", target_type, target),
+                            kwargs={"extra_args": extra_args},
                             queue="cloud",
                         ).get(timeout=300)
                     )
@@ -165,7 +168,7 @@ class CloudAssessor:
                 "error": "Trivy is not installed. Install Trivy (winget install AquaSecurity.Trivy or apt install trivy) to run container/IaC scans.",
                 "records": [],
             }
-        res, records = await adapter.scan(ctx, target_type, target)
+        res, records = await adapter.scan(ctx, target_type, target, extra_args=extra_args)
         return {
             "installed": True,
             "target": target,
@@ -185,6 +188,7 @@ class CloudAssessor:
         gcp_project_id: str = "",
         approve_live_cloud: bool = False,
         custom_prowler_path: Optional[str] = None,
+        extra_args: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Execute Prowler v5 CSPM/IaC assessment locally or via Docker worker-cloud queue."""
         from app.adapters.prowler_adapter import ProwlerAdapter, ProwlerFindingRecord
@@ -216,6 +220,7 @@ class CloudAssessor:
                                 "compliance": compliance,
                                 "aws_profile": aws_profile,
                                 "gcp_project_id": gcp_project_id,
+                                "extra_args": extra_args,
                             },
                             queue="cloud",
                         ).get(timeout=450)
@@ -252,6 +257,7 @@ class CloudAssessor:
             compliance=compliance,
             aws_profile=aws_profile,
             gcp_project_id=gcp_project_id,
+            extra_args=extra_args,
         )
         return {
             "installed": True,

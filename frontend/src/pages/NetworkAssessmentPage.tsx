@@ -294,9 +294,25 @@ export function NetworkAssessmentPage({
           )}
 
           <ToolPresetOverrideBox
-            tools={['nmap', 'nuclei', 'pathplunderer', 'katana']}
+            tools={[
+              'nmap',
+              'nuclei',
+              'pathplunderer',
+              'httpx',
+              ...(runKatana ? ['katana'] : []),
+              ...(runWapiti ? ['wapiti'] : []),
+              'ssh_audit',
+              'sslscan',
+              'testssl',
+              'smbclient',
+              'ldapsearch',
+              'snmpwalk',
+              'showmount',
+              'rpcinfo',
+              'netexec',
+            ]}
             selectedProjectId={selectedProjectId}
-            defaultTarget="127.0.0.1"
+            defaultTarget={ipsInput.split(/[\s,]+/)[0] || '127.0.0.1'}
             customToolArgs={customToolArgs}
             onChangeCustomToolArgs={setCustomToolArgs}
             onOpenHelp={onOpenHelp}
@@ -380,6 +396,30 @@ export function NetworkAssessmentPage({
               )}
             </div>
           )}
+          <ToolPresetOverrideBox
+            tools={[
+              'nmap',
+              'nuclei',
+              'pathplunderer',
+              'httpx',
+              ...(runKatana ? ['katana'] : []),
+              ...(runWapiti ? ['wapiti'] : []),
+              'ssh_audit',
+              'sslscan',
+              'testssl',
+              'smbclient',
+              'ldapsearch',
+              'snmpwalk',
+              'showmount',
+              'rpcinfo',
+              'netexec',
+            ]}
+            selectedProjectId={selectedProjectId}
+            defaultTarget="127.0.0.1"
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
           <div className="flex gap-2">
             <button
               disabled={!selectedProjectId}
@@ -483,6 +523,24 @@ export function NetworkAssessmentPage({
               </label>
             ))}
           </div>
+
+          <ToolPresetOverrideBox
+            tools={[
+              'nmap',
+              ...(selectedChecks.includes('ssh') ? ['ssh_audit'] : []),
+              ...(selectedChecks.includes('smb') ? ['smbclient', 'netexec', 'enum4linux_ng'] : []),
+              ...(selectedChecks.includes('ldap') ? ['ldapsearch'] : []),
+              ...(selectedChecks.includes('nfs') ? ['showmount', 'rpcinfo'] : []),
+              ...(selectedChecks.includes('tls') ? ['sslscan', 'testssl'] : []),
+              ...(selectedChecks.includes('snmp') ? ['snmpwalk'] : []),
+              'nuclei',
+            ]}
+            selectedProjectId={selectedProjectId}
+            defaultTarget={netTargets.split(/[\s,]+/)[0] || '127.0.0.1'}
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
 
           <button
             onClick={async () => {
@@ -602,6 +660,23 @@ export function NetworkAssessmentPage({
               )}
             </div>
           )}
+
+          <ToolPresetOverrideBox
+            tools={[
+              ...(importRunServiceEnum ? ['nmap'] : []),
+              ...(importRunNetworkAudit ? ['ssh_audit', 'sslscan', 'testssl', 'smbclient', 'ldapsearch', 'snmpwalk', 'showmount', 'rpcinfo', 'netexec'] : []),
+              ...(importRunWebDiscovery ? ['httpx'] : []),
+              ...(importRunNuclei ? ['nuclei'] : []),
+              ...(importRunDirDiscovery ? ['pathplunderer'] : []),
+              ...(importRunKatana ? ['katana'] : []),
+              ...(importRunWapiti ? ['wapiti'] : []),
+            ]}
+            selectedProjectId={selectedProjectId}
+            defaultTarget="127.0.0.1"
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
 
           <div className="flex gap-2">
             <button

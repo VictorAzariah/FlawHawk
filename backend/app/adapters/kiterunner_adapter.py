@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import platform
+import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,19 +64,74 @@ def find_kiterunner(custom_path: Optional[str] = None) -> Optional[str]:
     return find_executable(["kr", "kiterunner", "kr.exe"], extras)
 
 
-def default_api_wordlist(*, prefer_kite: bool = False) -> str:
+def resolve_kiterunner_wordlist(name_or_path: Optional[str] = None, *, prefer_kite: bool = False) -> str:
+    """Resolve Kiterunner wordlist paths, safely extracting bundled `.kite.tar.gz` archives on demand."""
+    raw = (name_or_path or "").strip()
+    if raw:
+        cand = Path(raw)
+        if cand.is_file():
+            if cand.name.endswith(".kite.tar.gz"):
+                return _extract_kite_archive(cand)
+            return str(cand)
+        bundled = KITERUNNER_WORDLISTS_DIR / raw
+        if bundled.is_file():
+            if bundled.name.endswith(".kite.tar.gz"):
+                return _extract_kite_archive(bundled)
+            return str(bundled)
+        # Support requesting `routes-large.kite` / `routes-small.kite` by name when only `.tar.gz` is committed
+        for arch_name in (f"{raw}.tar.gz", f"{raw}.kite.tar.gz"):
+            arch = KITERUNNER_WORDLISTS_DIR / arch_name
+            if arch.is_file():
+                return _extract_kite_archive(arch)
+        pp_wl = PATHPLUNDERER_WORDLISTS_DIR / raw
+        if pp_wl.is_file():
+            return str(pp_wl)
+        return raw
+
     if prefer_kite:
         for cand in (
             DEFAULT_KITERUNNER_ROUTES,
             KITERUNNER_WORDLISTS_DIR / "routes-small.kite",
+            KITERUNNER_WORDLISTS_DIR / "routes-small.kite.tar.gz",
+            KITERUNNER_WORDLISTS_DIR / "routes-large.kite",
+            KITERUNNER_WORDLISTS_DIR / "routes-large.kite.tar.gz",
         ):
             if cand.is_file():
-                return str(cand)
+                return _extract_kite_archive(cand) if cand.name.endswith(".tar.gz") else str(cand)
     cand = PATHPLUNDERER_WORDLISTS_DIR / "api-endpoints.txt"
     if cand.is_file():
         return str(cand)
     common = PATHPLUNDERER_WORDLISTS_DIR / "common.txt"
     return str(common) if common.is_file() else ""
+
+
+def _extract_kite_archive(archive_path: Path) -> str:
+    """Safely extract a single `.kite` file from a bundled Assetnote `.kite.tar.gz` archive."""
+    target_name = archive_path.name.removesuffix(".tar.gz")
+    dest_path = archive_path.parent / target_name
+    if dest_path.is_file() and dest_path.stat().st_size > 0:
+        return str(dest_path)
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = [m for m in tf.getmembers() if m.isfile() and Path(m.name).name == target_name and ".." not in Path(m.name).parts]
+        if not members:
+            raise FileNotFoundError(f"Expected '{target_name}' not found inside {archive_path.name}")
+        member = members[0]
+        src = tf.extractfile(member)
+        if src is None:
+            raise RuntimeError(f"Could not read '{target_name}' from {archive_path.name}")
+        tmp_path = dest_path.with_suffix(".kite.tmp")
+        with open(tmp_path, "wb") as out:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+        tmp_path.replace(dest_path)
+    return str(dest_path)
+
+
+def default_api_wordlist(*, prefer_kite: bool = False) -> str:
+    return resolve_kiterunner_wordlist(prefer_kite=prefer_kite)
 
 
 def build_safe_kiterunner_command(
@@ -177,7 +233,7 @@ class KiterunnerAdapter:
         proxy_url: str = "",
         extra_args: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        wl = (custom_wordlist or "").strip() or default_api_wordlist(prefer_kite=bool(self.binary))
+        wl = resolve_kiterunner_wordlist(custom_wordlist, prefer_kite=bool(self.binary))
         if self.binary and wl and Path(wl).is_file():
             ver = await self.get_version()
             args = build_safe_kiterunner_command(self.binary, base_url, wl, extra_args=extra_args)

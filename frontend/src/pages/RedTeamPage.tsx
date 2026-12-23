@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Building2, Check, GitCompare, HelpCircle, Network, Play, ShieldAlert, Upload, XCircle } from 'lucide-react'
 import { api } from '../api/client'
 import { AssetGraph } from '../components/AssetGraph'
-import { CommandPreviewPanel, PreScanChecklistPanel, ProjectProfileToolbar, RiskSelectorPanel } from '../components/AssessmentWidgets'
+import { CommandPreviewPanel, PreScanChecklistPanel, ProjectProfileToolbar, RiskSelectorPanel, ToolPresetOverrideBox } from '../components/AssessmentWidgets'
 import { VerificationBadge } from '../components/Badges'
 import type { AssessmentRun, Asset, RiskLevel } from '../types'
 
@@ -30,6 +30,7 @@ export function RedTeamPage({
   const [subApproval, setSubApproval] = useState(false)
   const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
+  const [customToolArgs, setCustomToolArgs] = useState<Record<string, string>>({})
 
   // Optional BloodHound AD recon & import
   const [bhStatus, setBhStatus] = useState<Record<string, unknown> | null>(null)
@@ -159,6 +160,22 @@ export function RedTeamPage({
               Include Web &amp; PathPlunderer audit on in-scope domains
             </label>
           </div>
+          <ToolPresetOverrideBox
+            tools={[
+              'endpoint_galaxy',
+              'subfinder',
+              'dnsx',
+              'amass',
+              ...(rtActiveApprove ? ['pathplunderer'] : []),
+              ...(rtNetAudit ? ['nmap', 'ssh_audit', 'sslscan', 'smbclient', 'ldapsearch'] : []),
+              ...(rtWebAudit ? ['httpx', 'nuclei', 'pathplunderer', 'katana'] : []),
+            ]}
+            selectedProjectId={selectedProjectId}
+            defaultTarget={rtPrimary.trim() || 'example.com'}
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
           <button
             onClick={async () => {
               setErr('')
@@ -173,6 +190,7 @@ export function RedTeamPage({
                   run_web_assessment: rtWebAudit,
                   risk_level: riskLevel,
                   approve_high_risk_intrusive: approveHighRisk,
+                  custom_tool_args: customToolArgs,
                 })
                 onLaunched()
               } catch (e) {
@@ -204,6 +222,14 @@ export function RedTeamPage({
               Confirm separate approval for active DNS queries
             </label>
           )}
+          <ToolPresetOverrideBox
+            tools={['endpoint_galaxy', 'subfinder', 'dnsx', 'amass', ...(subActiveWl ? ['pathplunderer'] : [])]}
+            selectedProjectId={selectedProjectId}
+            defaultTarget={subDomain.trim() || 'example.com'}
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
           <button
             onClick={async () => {
               setErr('')
@@ -213,6 +239,7 @@ export function RedTeamPage({
                   domain: subDomain,
                   active_wordlist_scan: subActiveWl,
                   approval_confirmed: subApproval,
+                  custom_tool_args: customToolArgs,
                 })
                 onLaunched()
               } catch (e) {

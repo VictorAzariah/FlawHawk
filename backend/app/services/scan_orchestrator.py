@@ -121,17 +121,22 @@ class ScanOrchestrator:
         udp_ports: Optional[List[int]] = None,
         timeout_sec: float = 1800.0,
         risk_level: str = "medium",
+        custom_nmap_args: Optional[List[str]] = None,
     ) -> Optional[tuple[ExecutionResult, List[NmapHostResult]]]:
         """Run Nmap locally or offload to Docker worker-network via Celery when running distributed."""
+        from app.adapters.nmap_adapter import validate_nmap_args
         prof = get_risk_profile(risk_level)
         eff_rate = max(rate_pps, prof.nmap_rate_pps) if risk_level != "low" else rate_pps
+        safe_extra = validate_nmap_args(list(custom_nmap_args or [])) if custom_nmap_args else []
         if nmap.is_available():
             if scan_kind == "tcp":
-                args = build_tcp_profile_command(nmap.binary, [target_ip], profile=profile, rate_pps=eff_rate, risk_level=risk_level)  # type: ignore[arg-type]
+                args = build_tcp_profile_command(nmap.binary, [target_ip], profile=profile, rate_pps=eff_rate, risk_level=risk_level, extra_safe_args=safe_extra or None)  # type: ignore[arg-type]
             elif scan_kind == "udp":
                 args = build_udp_important_command(nmap.binary, [target_ip], udp_ports=udp_ports, rate_pps=min(eff_rate, 15.0))  # type: ignore[arg-type]
             else:
                 args = build_service_enum_command(nmap.binary, target_ip, ports or [], rate_pps=min(eff_rate, 25.0), risk_level=risk_level)  # type: ignore[arg-type]
+                if safe_extra:
+                    args = validate_nmap_args(args[:-1] + safe_extra + [args[-1]])
             return await nmap.run_scan(ctx, args, timeout_sec=timeout_sec)
 
         if REDIS_URL:
@@ -650,6 +655,7 @@ class ScanOrchestrator:
                 rate_limit_rps=min(self.scope_engine.get_scope(project_id).rate_limit_rps, self.rate_governor.global_rps),
                 proxy_url=eff_proxy,
                 custom_paths=custom_paths,
+                custom_tool_args=custom_tool_args,
             )
             used = str(dir_summary.get("tool_used") or "pathplunderer")
             self.db.record_tool_execution(used, status="completed", duration_sec=time.monotonic() - t0)
@@ -686,12 +692,13 @@ class ScanOrchestrator:
             katana = KatanaAdapter(custom_paths.get("katana"))
             t0 = time.monotonic()
             try:
+                extra_katana = split_safe_custom_args(str((custom_tool_args or {}).get("katana") or ""))
                 if not katana.is_available() and REDIS_URL:
                     from app.core.celery_app import celery_web_exec_tool
                     rem_k = await asyncio.to_thread(
                         lambda: celery_web_exec_tool.apply_async(
                             args=("katana", url),
-                            kwargs={"kwargs": {"depth": 2, "rate_limit_rps": min(self.scope_engine.get_scope(project_id).rate_limit_rps, self.rate_governor.global_rps)}},
+                            kwargs={"kwargs": {"depth": 2, "rate_limit_rps": min(self.scope_engine.get_scope(project_id).rate_limit_rps, self.rate_governor.global_rps), "extra_args": extra_katana or None}},
                             queue="web",
                         ).get(timeout=180)
                     )
@@ -713,6 +720,7 @@ class ScanOrchestrator:
                         depth=2,
                         rate_limit_rps=min(self.scope_engine.get_scope(project_id).rate_limit_rps, self.rate_governor.global_rps),
                         proxy_url=eff_proxy,
+                        extra_args=extra_katana or None,
                     )
                     self.db.record_tool_execution("katana" if crawl_res.get("tool_used") == "katana" else "builtin_crawler", status="completed", duration_sec=time.monotonic() - t0)
                     if crawl_res.get("execution"):
@@ -772,7 +780,8 @@ class ScanOrchestrator:
                 ctx.update(phase="stage5_wapiti_safe", tool="wapiti")
                 t0 = time.monotonic()
                 try:
-                    w_res, w_findings = await wapiti.scan_target(ctx, url, approve_intrusive=False, proxy_url=eff_proxy)
+                    extra_wapiti = split_safe_custom_args(str((custom_tool_args or {}).get("wapiti") or ""))
+                    w_res, w_findings = await wapiti.scan_target(ctx, url, approve_intrusive=False, proxy_url=eff_proxy, extra_args=extra_wapiti or None)
                     self.db.record_tool_execution("wapiti", status="completed" if w_res.exit_code == 0 else "failed", error=w_res.stderr[:200], duration_sec=time.monotonic() - t0)
                     self._record_evidence(
                         project_id=project_id, task_id=ctx.task_id, artifact_type="wapiti_json",
@@ -905,6 +914,7 @@ class ScanOrchestrator:
                         preferred_engine=sqli_engine,
                         parameter=target_p,
                         data=target_data,
+                        custom_tool_args=custom_tool_args,
                     )
                     sqli_summary = {
                         "target": target_u,
@@ -1031,8 +1041,9 @@ class ScanOrchestrator:
                     else:
                         await ctx.checkpoint({"phase": "tcp_port_enum", "target": target_ip})
                         ctx.update(phase=f"phase1_tcp_{req.nmap_profile}", tool="nmap")
+                        extra_nmap = split_safe_custom_args(str((req.custom_tool_args or {}).get("nmap") or ""))
                         tcp_out = await self._run_nmap_phase(
-                            ctx, nmap, "tcp", target_ip, profile=req.nmap_profile, rate_pps=req.rate_pps, timeout_sec=1800.0, risk_level=req.risk_level
+                            ctx, nmap, "tcp", target_ip, profile=req.nmap_profile, rate_pps=req.rate_pps, timeout_sec=1800.0, risk_level=req.risk_level, custom_nmap_args=extra_nmap or None
                         )
                         if tcp_out is not None:
                             tcp_res, tcp_hosts = tcp_out
@@ -1099,8 +1110,9 @@ class ScanOrchestrator:
                         if req.run_service_enum and discovered_tcp_ports:
                             await ctx.checkpoint({"phase": "service_enum", "open_tcp": discovered_tcp_ports})
                             ctx.update(phase="phase3_service_enumeration", tool="nmap")
+                            extra_nmap = split_safe_custom_args(str((req.custom_tool_args or {}).get("nmap") or ""))
                             svc_out = await self._run_nmap_phase(
-                                ctx, nmap, "service", target_ip, ports=discovered_tcp_ports, rate_pps=req.rate_pps, timeout_sec=900.0, risk_level=req.risk_level
+                                ctx, nmap, "service", target_ip, ports=discovered_tcp_ports, rate_pps=req.rate_pps, timeout_sec=900.0, risk_level=req.risk_level, custom_nmap_args=extra_nmap or None
                             )
                             if svc_out is not None:
                                 _, svc_hosts = svc_out
@@ -1294,7 +1306,8 @@ class ScanOrchestrator:
                     if req.run_service_enum and (nmap.is_available() or REDIS_URL):
                         await ctx.checkpoint()
                         ctx.update(phase="service_enumeration", tool="nmap")
-                        svc_out = await self._run_nmap_phase(ctx, nmap, "service", target_ip, ports=ports, rate_pps=10.0, timeout_sec=600.0, risk_level=req.risk_level)
+                        extra_nmap = split_safe_custom_args(str((req.custom_tool_args or {}).get("nmap") or ""))
+                        svc_out = await self._run_nmap_phase(ctx, nmap, "service", target_ip, ports=ports, rate_pps=10.0, timeout_sec=600.0, risk_level=req.risk_level, custom_nmap_args=extra_nmap or None)
                         if svc_out is not None:
                             _, svc_hosts = svc_out
                             for h in svc_hosts:
@@ -1620,6 +1633,7 @@ class ScanOrchestrator:
                         rate_limit_rps=req.rate_limit_rps,
                         threads=req.concurrency,
                         custom_paths=self._get_custom_tool_paths(),
+                        custom_tool_args=req.custom_tool_args,
                     )
                     self._finish_run(req.project_id, run_id, "completed")
                     return {
@@ -1861,9 +1875,10 @@ class ScanOrchestrator:
 
                 custom_trivy = self._get_custom_tool_paths().get("trivy")
                 ctx.update(phase="trivy_container_iac_scan", tool="trivy")
+                extra_trivy = split_safe_custom_args(str((req.custom_tool_args or {}).get("trivy") or ""))
                 for t_target in req.local_trivy_targets:
                     await ctx.checkpoint()
-                    tr = await self.cloud_assessor.run_trivy_assessment(ctx, req.trivy_target_type, t_target, custom_trivy)
+                    tr = await self.cloud_assessor.run_trivy_assessment(ctx, req.trivy_target_type, t_target, custom_trivy, extra_args=extra_trivy or None)
                     trivy_results.append({"target": t_target, "installed": tr["installed"], "count": len(tr.get("records", [])), "error": tr.get("error")})
                     for rec in tr.get("records") or []:
                         self.findings.upsert_finding(
@@ -1889,6 +1904,7 @@ class ScanOrchestrator:
                     ctx.update(phase=f"prowler_{req.prowler_provider}_cspm", tool="prowler")
                     custom_prowler = self._get_custom_tool_paths().get("prowler")
                     t0 = time.monotonic()
+                    extra_prowler = split_safe_custom_args(str((req.custom_tool_args or {}).get("prowler") or ""))
                     pr = await self.cloud_assessor.run_prowler_assessment(
                         ctx,
                         req.prowler_provider,
@@ -1899,6 +1915,7 @@ class ScanOrchestrator:
                         gcp_project_id=req.prowler_gcp_project,
                         approve_live_cloud=req.approve_live_cloud_prowler,
                         custom_prowler_path=custom_prowler,
+                        extra_args=extra_prowler or None,
                     )
                     self.db.record_tool_execution(
                         "prowler",
@@ -2360,12 +2377,14 @@ class ScanOrchestrator:
                     self._finish_run(req.project_id, run_id, "completed")
                     return {"installed": False, "error": "Wapiti is not installed on this host."}
                 eff_proxy = self.burp.get_active_proxy_url() if self.burp else ""
+                extra_wapiti = split_safe_custom_args(str((req.custom_tool_args or {}).get("wapiti") or ""))
                 res, w_findings = await wapiti.scan_target(
                     ctx,
                     req.target_url,
                     modules=req.modules,
                     approve_intrusive=req.approve_intrusive_modules,
                     proxy_url=eff_proxy,
+                    extra_args=extra_wapiti or None,
                 )
                 self.db.record_tool_execution("wapiti", status="completed" if res.exit_code == 0 else "failed", error=res.stderr[:200], duration_sec=time.monotonic() - t0)
                 self._record_evidence(
@@ -2411,8 +2430,9 @@ class ScanOrchestrator:
             try:
                 katana = KatanaAdapter(self._get_custom_tool_paths().get("katana"))
                 eff_proxy = self.burp.get_active_proxy_url() if self.burp else ""
+                extra_katana = split_safe_custom_args(str((req.custom_tool_args or {}).get("katana") or ""))
                 res = await katana.crawl(
-                    ctx, self.rate_governor, req.target_url, depth=req.depth, rate_limit_rps=req.rate_limit_rps, proxy_url=eff_proxy
+                    ctx, self.rate_governor, req.target_url, depth=req.depth, rate_limit_rps=req.rate_limit_rps, proxy_url=eff_proxy, extra_args=extra_katana or None
                 )
                 self.db.record_tool_execution(res.get("tool_used") or "katana", status="completed", duration_sec=time.monotonic() - t0)
                 ctx.update(urls_discovered=len(res.get("endpoints") or []))
@@ -2575,6 +2595,7 @@ class ScanOrchestrator:
                     rate_limit_rps=min(self.scope_engine.get_scope(req.project_id).rate_limit_rps, 10.0 if req.risk_level != "low" else 4.0),
                     proxy_url=eff_proxy,
                     wordlist_path=req.custom_wordlist,
+                    custom_tool_args=req.custom_tool_args,
                 )
 
                 parsed_root = urlparse(req.target_url)
@@ -2669,7 +2690,7 @@ class ScanOrchestrator:
                             prm = ep["parameters"][0]
                             sep = "&" if "?" in u_ep else "?"
                             try:
-                                sq = await self.sqli.assess_target(ctx, f"{u_ep}{sep}{prm}=1", preferred_engine=req.sqli_engine, parameter=prm)
+                                sq = await self.sqli.assess_target(ctx, f"{u_ep}{sep}{prm}=1", preferred_engine=req.sqli_engine, parameter=prm, custom_tool_args=req.custom_tool_args)
                                 for sqf in sq.get("findings") or []:
                                     self.findings.upsert_finding(
                                         project_id=req.project_id,

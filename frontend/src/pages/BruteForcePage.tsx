@@ -121,6 +121,8 @@ export function BruteForcePage({
               <input value={bfWordlist} onChange={(e) => setBfWordlist(e.target.value)} className="flex-1 p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100" />
               <button type="button" onClick={() => setBfWordlist('common.txt')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-zinc-300">common.txt</button>
               <button type="button" onClick={() => setBfWordlist('routes.kite')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-cyan-300">routes.kite</button>
+              <button type="button" onClick={() => setBfWordlist('routes-small.kite')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-cyan-300">routes-small.kite</button>
+              <button type="button" onClick={() => setBfWordlist('routes-large.kite')} className="px-2 py-1 rounded bg-[#101010] border border-zinc-800 text-[10px] text-violet-300">routes-large.kite</button>
             </div>
           </div>
         </div>
@@ -144,7 +146,11 @@ export function BruteForcePage({
         )}
 
         <ToolPresetOverrideBox
-          tools={['pathplunderer', 'kiterunner', 'gobuster', 'feroxbuster']}
+          tools={
+            bfToolPref === 'auto'
+              ? ['pathplunderer', 'gobuster', 'feroxbuster', 'kiterunner']
+              : [bfToolPref === 'builtin' ? 'pathplunderer' : bfToolPref, 'kiterunner']
+          }
           selectedProjectId={selectedProjectId}
           defaultTarget={bfTarget || 'http://127.0.0.1:8080'}
           customToolArgs={customToolArgs}

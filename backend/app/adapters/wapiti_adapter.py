@@ -65,6 +65,7 @@ def build_safe_wapiti_command(
     max_scan_time_sec: int = 90,
     scope: str = "folder",
     proxy_url: str = "",
+    extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     mods = select_wapiti_modules(modules, approve_intrusive=approve_intrusive)
     safe_scope = scope if scope in ("url", "page", "folder", "subdomain", "domain") else "folder"
@@ -94,6 +95,9 @@ def build_safe_wapiti_command(
     ]
     if proxy_url:
         args.extend(["-p", proxy_url])
+    if extra_args:
+        from app.adapters.base import sanitize_extra_cli_args
+        args.extend(sanitize_extra_cli_args(extra_args))
     return args
 
 
@@ -168,6 +172,7 @@ class WapitiAdapter:
         approve_intrusive: bool = False,
         proxy_url: str = "",
         timeout_sec: float = 150.0,
+        extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[Dict[str, Any]]]:
         if not self.binary:
             raise FileNotFoundError("Wapiti binary is not installed.")
@@ -181,6 +186,7 @@ class WapitiAdapter:
                 modules=modules,
                 approve_intrusive=approve_intrusive,
                 proxy_url=proxy_url,
+                extra_args=extra_args,
             )
             res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=timeout_sec, tool_version=ver)
             raw = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.is_file() else ""

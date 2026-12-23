@@ -217,9 +217,20 @@ export function WebAssessmentPage({
             </div>
           )}
           <ToolPresetOverrideBox
-            tools={['nuclei', 'pathplunderer', 'katana', 'wapiti', 'httpx']}
+            tools={[
+              'httpx',
+              'pathplunderer',
+              ...(runNuclei ? ['nuclei'] : []),
+              ...(runKatana ? ['katana'] : []),
+              ...(runOffatSpec ? ['offat'] : []),
+              ...(runWapiti ? ['wapiti'] : []),
+              ...(runWhatweb ? ['whatweb'] : []),
+              ...(runNikto ? ['nikto'] : []),
+              ...(runDnsTls ? ['sslscan', 'testssl'] : []),
+              ...(runSqliCheck ? (sqliEngine === 'sqlmap' ? ['sqlmap'] : sqliEngine === 'ghauri' ? ['ghauri'] : ['sqlmap', 'ghauri']) : []),
+            ]}
             selectedProjectId={selectedProjectId}
-            defaultTarget="http://127.0.0.1:8080"
+            defaultTarget={urlsInput.split(/[\s,]+/)[0] || 'http://127.0.0.1:8080'}
             customToolArgs={customToolArgs}
             onChangeCustomToolArgs={setCustomToolArgs}
             onOpenHelp={onOpenHelp}
@@ -323,6 +334,14 @@ export function WebAssessmentPage({
             <input type="checkbox" checked={offatApproveLive} onChange={(e) => setOffatApproveLive(e.target.checked)} className="accent-amber-500" />
             Approve active live OFFAT HTTP API probing against authorized target (unchecked = spec/source-only static audit)
           </label>
+          <ToolPresetOverrideBox
+            tools={['offat']}
+            selectedProjectId={selectedProjectId}
+            defaultTarget={offatTarget || 'http://127.0.0.1:8080'}
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
           <button
             onClick={async () => {
               setErr('')
@@ -334,6 +353,7 @@ export function WebAssessmentPage({
                   openapi_spec_json: offatSpecJson,
                   source_dir: offatSourceDir,
                   explicit_live_approval: offatApproveLive,
+                  custom_tool_args: customToolArgs,
                 })
                 onLaunched()
               } catch (e) {
@@ -374,6 +394,14 @@ export function WebAssessmentPage({
             <input type="checkbox" checked={wapitiApproveIntrusive} onChange={(e) => setWapitiApproveIntrusive(e.target.checked)} className="accent-amber-500" />
             Explicitly approve state-testing modules (`xss`, `sql`, `file`, `ssrf`, `csrf`)
           </label>
+          <ToolPresetOverrideBox
+            tools={['wapiti']}
+            selectedProjectId={selectedProjectId}
+            defaultTarget={wapitiTarget || 'http://127.0.0.1:8080'}
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
           <button
             onClick={async () => {
               setErr('')
@@ -383,6 +411,7 @@ export function WebAssessmentPage({
                   target_url: wapitiTarget,
                   modules: wapitiModules.split(',').map((s) => s.trim()).filter(Boolean),
                   approve_intrusive_modules: wapitiApproveIntrusive,
+                  custom_tool_args: customToolArgs,
                 })
                 onLaunched()
               } catch (e) {
@@ -419,11 +448,19 @@ export function WebAssessmentPage({
               <input type="range" min={1} max={4} value={katanaDepth} onChange={(e) => setKatanaDepth(Number(e.target.value))} className="w-full accent-cyan-500" />
             </div>
           </div>
+          <ToolPresetOverrideBox
+            tools={['katana']}
+            selectedProjectId={selectedProjectId}
+            defaultTarget={katanaTarget || 'http://127.0.0.1:8080'}
+            customToolArgs={customToolArgs}
+            onChangeCustomToolArgs={setCustomToolArgs}
+            onOpenHelp={onOpenHelp}
+          />
           <button
             onClick={async () => {
               setErr('')
               try {
-                await api.launchKatana({ project_id: selectedProjectId, target_url: katanaTarget, depth: katanaDepth, rate_limit_rps: 2.0 })
+                await api.launchKatana({ project_id: selectedProjectId, target_url: katanaTarget, depth: katanaDepth, rate_limit_rps: 2.0, custom_tool_args: customToolArgs })
                 onLaunched()
               } catch (e) {
                 setErr((e as Error).message)

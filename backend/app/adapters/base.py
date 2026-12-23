@@ -40,6 +40,39 @@ class ExecutionResult:
     timed_out: bool = False
 
 
+FORBIDDEN_GENERIC_CUSTOM_FLAGS = {
+    "--dump", "--dump-all", "--os-shell", "--os-pwn", "--sql-shell", "--brute",
+    "--ddos", "--dos", "-oS", "--exploit", "--eval",
+}
+
+
+def sanitize_extra_cli_args(raw_or_tokens: str | List[str] | None) -> List[str]:
+    """Validate optional user-supplied CLI tokens, blocking shell injection and destructive flags."""
+    if not raw_or_tokens:
+        return []
+    if isinstance(raw_or_tokens, str):
+        clean = raw_or_tokens.strip()
+        if not clean:
+            return []
+        if any(ch in clean for ch in (";", "&", "|", "`", "$", "\n", "\r", ">", "<")):
+            raise UnsafeArgumentError("Shell metacharacters (`;`, `&`, `|`, `` ` ``, `$`, `<`, `>`) are forbidden in optional arguments.")
+        try:
+            tokens = shlex.split(clean)
+        except ValueError as exc:
+            raise UnsafeArgumentError(f"Malformed custom command flags: {exc}") from exc
+    else:
+        tokens = [str(t).strip() for t in raw_or_tokens if str(t).strip()]
+    out: List[str] = []
+    for tok in tokens:
+        if any(ch in tok for ch in (";", "&", "|", "`", "$", "\n", "\r", ">", "<")):
+            raise UnsafeArgumentError(f"Disallowed shell character in custom argument: {tok}")
+        low = tok.lower().split("=")[0]
+        if low in FORBIDDEN_GENERIC_CUSTOM_FLAGS:
+            raise UnsafeArgumentError(f"Disallowed destructive/exploit flag rejected: {tok}")
+        out.append(tok)
+    return out
+
+
 class UnsafeArgumentError(ValueError):
     """Raised when forbidden offensive/evasive/arbitrary flags are passed to an adapter."""
 

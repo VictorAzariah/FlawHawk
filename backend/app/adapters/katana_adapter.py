@@ -45,6 +45,7 @@ def build_safe_katana_command(
     concurrency: int = 2,
     js_crawl: bool = True,
     proxy_url: str = "",
+    extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     safe_depth = max(1, min(int(depth), 4))
     safe_rps = max(1, min(int(round(rate_limit_rps)), 15))
@@ -72,6 +73,9 @@ def build_safe_katana_command(
         args.append("-jc")
     if proxy_url:
         args.extend(["-proxy", proxy_url])
+    if extra_args:
+        from app.adapters.base import sanitize_extra_cli_args
+        args.extend(sanitize_extra_cli_args(extra_args))
     return args
 
 
@@ -259,6 +263,7 @@ class KatanaAdapter:
         rate_limit_rps: float = 2.0,
         proxy_url: str = "",
         timeout_sec: float = 120.0,
+        extra_args: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         parsed_root = urlparse(target_url)
         target_host = (parsed_root.hostname or "").lower()
@@ -266,7 +271,7 @@ class KatanaAdapter:
         if self.binary:
             ver = await self.get_version()
             args = build_safe_katana_command(
-                self.binary, target_url, depth=depth, rate_limit_rps=rate_limit_rps, proxy_url=proxy_url
+                self.binary, target_url, depth=depth, rate_limit_rps=rate_limit_rps, proxy_url=proxy_url, extra_args=extra_args
             )
             import tempfile
             with tempfile.TemporaryDirectory(prefix="flawhawk_katana_") as tmpdir:

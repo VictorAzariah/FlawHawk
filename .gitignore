@@ -43,6 +43,9 @@ data/
 reports_out/
 backups/
 
+# Large extracted Kiterunner wordlist (committed compressed as routes-large.kite.tar.gz to stay <100MB GitHub limit)
+wordlists/kiterunner/routes-large.kite
+
 # Private target lists and customer assessment inputs
 targets*.txt
 scope*.json

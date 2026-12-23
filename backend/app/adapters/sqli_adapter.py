@@ -285,6 +285,7 @@ class SQLiAssessmentAdapter:
         headers: Optional[List[str]] = None,
         timeout_sec: float = 120.0,
         allow_fallback: bool = True,
+        custom_tool_args: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         pref = (preferred_engine or "auto").lower().strip()
         if pref not in ("auto", "sqlmap", "ghauri"):
@@ -311,11 +312,13 @@ class SQLiAssessmentAdapter:
                         ctx.log(f"{fallback_reason}; evaluating fallback engine.", level="WARN")
                 continue
 
+            from app.adapters.base import sanitize_extra_cli_args
+            eng_extra = sanitize_extra_cli_args(str((custom_tool_args or {}).get(eng) or ""))
             ver = (await probe_version(binary, ["--version"])) or "unknown"
             args = (
-                build_safe_sqlmap_command(binary, target_url, parameter=parameter, data=data, cookie=cookie, headers=headers)
+                build_safe_sqlmap_command(binary, target_url, parameter=parameter, data=data, cookie=cookie, headers=headers, extra_args=eng_extra or None)
                 if eng == "sqlmap"
-                else build_safe_ghauri_command(binary, target_url, parameter=parameter, data=data, cookie=cookie, headers=headers)
+                else build_safe_ghauri_command(binary, target_url, parameter=parameter, data=data, cookie=cookie, headers=headers, extra_args=eng_extra or None)
             )
             with tempfile.TemporaryDirectory(prefix=f"flawhawk_{eng}_") as tmpdir:
                 res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=timeout_sec, tool_version=ver)

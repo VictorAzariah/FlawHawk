@@ -202,6 +202,7 @@ class OffatScanRequest(BaseModel):
     source_dir: str = ""
     explicit_live_approval: bool = False
     rate_limit_rps: float = Field(default=2.0, ge=0.5, le=10.0)
+    custom_tool_args: Dict[str, str] = Field(default_factory=dict)
 
 
 class WapitiScanRequest(BaseModel):
@@ -210,6 +211,7 @@ class WapitiScanRequest(BaseModel):
     modules: List[str] = Field(default_factory=lambda: ["http_headers", "cookieflags", "csp", "htaccess", "backup"])
     approve_intrusive_modules: bool = False
     scope: Literal["url", "page", "folder", "subdomain", "domain"] = "folder"
+    custom_tool_args: Dict[str, str] = Field(default_factory=dict)
 
 
 class KatanaCrawlRequest(BaseModel):
@@ -217,6 +219,7 @@ class KatanaCrawlRequest(BaseModel):
     target_url: str
     depth: int = Field(default=2, ge=1, le=4)
     rate_limit_rps: float = Field(default=2.0, ge=0.5, le=15.0)
+    custom_tool_args: Dict[str, str] = Field(default_factory=dict)
 
 
 class PortWebVerifyRequest(BaseModel):
@@ -327,6 +330,7 @@ class SubdomainScanRequest(BaseModel):
     approval_confirmed: bool = False
     custom_wordlist: Optional[str] = None
     run_dir_discovery: bool = False
+    custom_tool_args: Dict[str, str] = Field(default_factory=dict)
 
 
 class CloudScanRequest(BaseModel):
@@ -346,6 +350,7 @@ class CloudScanRequest(BaseModel):
     notify_email: str = ""
     risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
+    custom_tool_args: Dict[str, str] = Field(default_factory=dict)
 
 
 class RedTeamReconRequest(BaseModel):
@@ -362,6 +367,7 @@ class RedTeamReconRequest(BaseModel):
     run_web_assessment: bool = False
     risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
+    custom_tool_args: Dict[str, str] = Field(default_factory=dict)
 
 
 class AuthPostureRequest(BaseModel):
@@ -393,11 +399,13 @@ class ScanProfileCreate(BaseModel):
 
 class CustomCommandPreviewRequest(BaseModel):
     tool: Literal[
-        "nmap", "nuclei", "pathplunderer", "endpointgalaxy", "trivy", "prowler",
+        "nmap", "nuclei", "pathplunderer", "endpointgalaxy", "endpoint_galaxy", "trivy", "prowler",
         "gobuster", "feroxbuster", "httpx", "zap", "katana", "wapiti",
         "offat", "ssh_audit", "sslscan", "subfinder", "dnsx", "whatweb",
         "sqlmap", "ghauri", "kiterunner", "arjun", "schemathesis", "pynt",
         "nikto", "testssl", "gcloud", "bloodhound_python",
+        "amass", "smbclient", "rpcclient", "ldapsearch", "snmpwalk",
+        "showmount", "rpcinfo", "netexec", "enum4linux_ng", "cloud_enum", "lazys3", "wpscan",
     ]
     project_id: Optional[str] = None
     target: str

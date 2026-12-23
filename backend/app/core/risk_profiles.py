@@ -74,7 +74,7 @@ RISK_PROFILES: Dict[RiskLevel, RiskExecutionProfile] = {
         operational_impact="Very Low (<2-10 req/s; no vuln NSE scripts or active SQLi/fuzzing)",
         nmap_rate_pps=10.0,
         nmap_timing="-T2",
-        nmap_service_scripts="default and safe and not (brute or exploit or dos or intrusive)",
+        nmap_service_scripts="default and safe and not (dos or exploit or brute)",
         nmap_top_ports=1000,
         nuclei_mode="safe_tags",
         nuclei_tags=["misconfig", "exposure", "ssl", "tls", "tech"],
@@ -97,7 +97,7 @@ RISK_PROFILES: Dict[RiskLevel, RiskExecutionProfile] = {
         operational_impact="Moderate (bounded 3 req/s; executes standard non-DoS Nuclei templates and safe Nmap vuln NSE scripts)",
         nmap_rate_pps=25.0,
         nmap_timing="-T3",
-        nmap_service_scripts="default,safe,vuln and not (dos or exploit or brute or intrusive)",
+        nmap_service_scripts="default,safe,vuln and not (dos or exploit or brute)",
         nmap_top_ports=1000,
         nuclei_mode="default_target_safe_filtered",
         nuclei_tags=[],  # Empty tag list = full default Nuclei run (`nuclei -u target -etags ...`)

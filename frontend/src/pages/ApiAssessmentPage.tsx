@@ -222,16 +222,38 @@ export function ApiAssessmentPage({
 
         <div>
           <label className="block text-zinc-400 mb-1">Optional Kiterunner / API Wordlist Override (Defaults to bundled <code>wordlists/kiterunner/routes.kite</code>)</label>
-          <input
-            value={customWordlist}
-            onChange={(e) => setCustomWordlist(e.target.value)}
-            placeholder="Leave empty for bundled routes.kite (or provide local wordlist filename/path)"
-            className="w-full p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100"
-          />
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={customWordlist}
+              onChange={(e) => setCustomWordlist(e.target.value)}
+              placeholder="Leave empty for bundled routes.kite (or pick routes-small / routes-large)"
+              className="flex-1 min-w-[220px] p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100"
+            />
+            {['routes.kite', 'routes-small.kite', 'routes-large.kite'].map((wl) => (
+              <button
+                key={wl}
+                type="button"
+                onClick={() => setCustomWordlist(wl)}
+                className={`px-2 py-1 rounded border text-[10px] font-mono ${
+                  customWordlist === wl ? 'bg-cyan-950/60 border-cyan-500 text-cyan-300' : 'bg-[#101010] border-zinc-800 text-zinc-300'
+                }`}
+              >
+                {wl}
+              </button>
+            ))}
+          </div>
         </div>
 
         <ToolPresetOverrideBox
-          tools={['kiterunner', 'arjun', 'schemathesis', 'pynt', 'nuclei', 'offat']}
+          tools={[
+            'offat',
+            'arjun',
+            ...(runKiterunner ? ['kiterunner'] : []),
+            ...(runNuclei ? ['nuclei'] : []),
+            ...(runSchemathesis ? ['schemathesis'] : []),
+            ...(runPynt ? ['pynt'] : []),
+            ...(runSqliCheck ? (sqliEngine === 'sqlmap' ? ['sqlmap'] : sqliEngine === 'ghauri' ? ['ghauri'] : ['sqlmap', 'ghauri']) : []),
+          ]}
           selectedProjectId={selectedProjectId}
           defaultTarget={targetUrl.trim() || 'http://127.0.0.1:8080'}
           customToolArgs={customToolArgs}

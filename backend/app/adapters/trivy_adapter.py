@@ -39,10 +39,15 @@ def find_trivy(custom_path: Optional[str] = None) -> Optional[str]:
     return find_executable(["trivy", "trivy.exe"], extras)
 
 
-def build_trivy_command(trivy_bin: str, target_type: str, target: str) -> List[str]:
+def build_trivy_command(trivy_bin: str, target_type: str, target: str, *, extra_args: Optional[List[str]] = None) -> List[str]:
     if target_type not in ("fs", "image", "config"):
         raise ValueError(f"Unsupported Trivy target type: {target_type}")
-    return [trivy_bin, target_type, "--format", "json", "--quiet", target]
+    args = [trivy_bin, target_type, "--format", "json", "--quiet"]
+    if extra_args:
+        from app.adapters.base import sanitize_extra_cli_args
+        args.extend(sanitize_extra_cli_args(extra_args))
+    args.append(target)
+    return args
 
 
 def parse_trivy_json(raw_json: str) -> List[TrivyFindingRecord]:
@@ -101,11 +106,13 @@ class TrivyAdapter:
         ctx: Optional[TaskContext],
         target_type: str,
         target: str,
+        *,
+        extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[TrivyFindingRecord]]:
         if not self.binary:
             raise FileNotFoundError("Trivy is not installed on this host.")
         ver = await self.get_version()
-        args = build_trivy_command(self.binary, target_type, target)
+        args = build_trivy_command(self.binary, target_type, target, extra_args=extra_args)
         with tempfile.TemporaryDirectory(prefix="flawhawk_trivy_") as tmpdir:
             res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=300.0, tool_version=ver)
         return res, parse_trivy_json(res.stdout)
