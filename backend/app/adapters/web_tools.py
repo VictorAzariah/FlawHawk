@@ -62,7 +62,7 @@ TOOL_COMMAND_PRESETS: Dict[str, List[Dict[str, Any]]] = {
     "nmap": [
         {"id": "light", "label": "Light (Top 1000 Safe)", "description": "Conservative -T2 top 1000 TCP scan at 10 pps", "options": {"profile": "default_ports", "rate_limit_rps": 10}, "extra_args": []},
         {"id": "normal", "label": "Normal (Default + Service Enum)", "description": "Standard -T2/-sV -sC service version discovery", "options": {"profile": "default_ports", "rate_limit_rps": 15}, "extra_args": ["-sV", "-sC"]},
-        {"id": "aggressive", "label": "Aggressive (All 65535 Ports, Non-DoS)", "description": "Full -p- port sweep with safe NSE checks (-T3, max-rate 30)", "options": {"profile": "all_ports", "rate_limit_rps": 25}, "extra_args": ["-sV", "--script", "default,safe and not (dos or exploit or brute)"]},
+        {"id": "aggressive", "label": "Aggressive (All 65535 Ports, Safe Vuln NSE)", "description": "Full -p- port sweep with safe vuln NSE checks excluding brute/dos/exploit (-T3)", "options": {"profile": "all_ports", "rate_limit_rps": 25}, "extra_args": ["-sV", "--script", "(default or safe or vuln) and not (dos or exploit or brute)"]},
     ],
     "nuclei": [
         {"id": "light", "label": "Light (Safe Config/Exposure)", "description": "1 req/s misconfig, exposure, ssl, tls, tech tags only", "options": {"risk_level": "low", "rate_limit_rps": 1}, "extra_args": []},

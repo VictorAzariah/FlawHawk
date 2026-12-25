@@ -32,14 +32,42 @@ def test_nmap_command_builders_and_xml_parser():
 
     svc_cmd = build_service_enum_command("nmap", "127.0.0.1", [80, 443])
     assert "-sV" in svc_cmd and "-sC" in svc_cmd
-    assert "default,safe,vuln and not (dos or exploit or brute)" in " ".join(svc_cmd)
+    assert "(default or safe or vuln) and not (dos or exploit or brute)" in " ".join(svc_cmd)
     assert "-T3" in svc_cmd and "--max-rate" in svc_cmd and "25" in svc_cmd
 
     svc_low = build_service_enum_command("nmap", "127.0.0.1", [80, 443], risk_level="low")
-    assert "default and safe and not (dos or exploit or brute)" in " ".join(svc_low)
+    assert "(default or safe or vuln) and not (dos or exploit or brute)" in " ".join(svc_low)
 
     with pytest.raises(UnsafeArgumentError):
         validate_nmap_args(["nmap", "--script", "exploit", "127.0.0.1"])
+    with pytest.raises(UnsafeArgumentError):
+        validate_nmap_args(["nmap", "--script", "brute", "127.0.0.1"])
+    with pytest.raises(UnsafeArgumentError):
+        validate_nmap_args(["nmap", "--script", "dos", "127.0.0.1"])
+
+    from app.adapters.nmap_adapter import analyze_http_enum_output
+    fp_many = analyze_http_enum_output(
+        "\n".join(f"  /path{i}/: Possible admin folder" for i in range(12))
+    )
+    assert fp_many["likely_false_positive"] is True
+    assert fp_many["count"] == 12
+    assert fp_many["confidence"] == "low"
+    assert fp_many["severity"] == "informational"
+
+    fp_uniform = analyze_http_enum_output(
+        "  /admin/: Potentially interesting folder\n"
+        "  /login/: Potentially interesting folder\n"
+        "  /backup/: Potentially interesting folder\n"
+        "  /test/: Potentially interesting folder\n"
+    )
+    assert fp_uniform["likely_false_positive"] is True
+
+    fp_few = analyze_http_enum_output(
+        "  /robots.txt: Robots file\n"
+        "  /.git/HEAD: Git repo exposed\n"
+    )
+    assert fp_few["likely_false_positive"] is False
+    assert fp_few["count"] == 2
 
     sample_xml = """<?xml version="1.0"?>
     <nmaprun>

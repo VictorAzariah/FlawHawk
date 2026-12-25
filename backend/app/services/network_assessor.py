@@ -909,24 +909,53 @@ class NetworkAssessor:
                     if dhcp.get("responded"):
                         checks_run.append(f"dhcp:{p}")
 
-            # 14. Reviewed non-destructive Nmap NSE follow-up (depth scales with risk_level)
+            # 14. Non-destructive Nmap NSE vuln/safe follow-up (always excludes brute/dos/exploit)
             nmap = NmapAdapter()
-            if nmap.is_available() and risk_norm in ("medium", "high") and ("nfs" in active_checks or "tls" in active_checks or "smb" in active_checks):
-                nse_ports = [p for p in port_list if p in (22, 80, 443, 445, 2049, 8080, 8443)]
+            if nmap.is_available() and port_list:
+                nse_ports = sorted({int(p) for p in port_list if 1 <= int(p) <= 65535})[:40]
                 if nse_ports:
                     try:
+                        from app.adapters.nmap_adapter import analyze_http_enum_output
                         args = build_service_enum_command(
                             nmap.binary,  # type: ignore[arg-type]
                             target,
                             nse_ports,
-                            scripts=["nfs-showmount", "ssl-enum-ciphers", "smb2-security-mode", "ssh2-enum-algorithms"],
                             risk_level=risk_norm,
                         )
-                        _, hosts = await nmap.run_scan(ctx, args, timeout_sec=180.0)
+                        _, hosts = await nmap.run_scan(ctx, args, timeout_sec=240.0)
                         for h in hosts:
                             for pr in h.ports:
                                 for sc in pr.scripts:
-                                    if sc["id"] == "nfs-showmount" and sc["output"].strip():
+                                    sid = sc.get("id", "")
+                                    out_s = (sc.get("output") or "").strip()
+                                    if not out_s:
+                                        continue
+                                    if sid == "http-enum":
+                                        fp_chk = analyze_http_enum_output(out_s)
+                                        if fp_chk["count"] > 0:
+                                            host_findings.append({
+                                                "title": (
+                                                    f"Nmap http-enum Returned {fp_chk['count']} Paths (Likely False Positive) — Port {pr.port}"
+                                                    if fp_chk["likely_false_positive"]
+                                                    else f"Nmap http-enum Discovered Paths ({fp_chk['count']}) — Port {pr.port}"
+                                                ),
+                                                "severity": "informational",
+                                                "confidence": fp_chk["confidence"],
+                                                "cwe": "CWE-200",
+                                                "port": pr.port,
+                                                "service": pr.service_name or "http",
+                                                "evidence": out_s[:800],
+                                                "description": (
+                                                    fp_chk["reason"]
+                                                    if fp_chk["likely_false_positive"]
+                                                    else "Nmap http-enum reported potential web paths; confirm manually."
+                                                ),
+                                                "recommended_fix": (
+                                                    "Verify against a known nonexistent URL (soft-404 baseline) and cross-check with PathPlunderer before treating paths as valid exposures."
+                                                ),
+                                                "method": "nmap --script http-enum (FP-checked)",
+                                            })
+                                    elif sid == "nfs-showmount":
                                         host_findings.append({
                                             "title": f"NFS Exports Advertised (Port {pr.port})",
                                             "severity": "medium",
@@ -934,10 +963,24 @@ class NetworkAssessor:
                                             "cwe": "CWE-284",
                                             "port": pr.port,
                                             "service": "nfs",
-                                            "evidence": sc["output"][:600],
+                                            "evidence": out_s[:600],
                                             "description": "NFS server lists exported filesystems via rpc.mountd.",
                                             "recommended_fix": "Restrict /etc/exports to explicit host IPs with root_squash enabled.",
                                             "method": "nmap --script nfs-showmount",
+                                        })
+                                    elif "vulnerable" in out_s.lower() and "not vulnerable" not in out_s.lower():
+                                        likely_only = "likely vulnerable" in out_s.lower()
+                                        host_findings.append({
+                                            "title": f"Nmap NSE Potential Vulnerability: {sid} (Port {pr.port})",
+                                            "severity": "medium" if likely_only else "high",
+                                            "confidence": "low" if likely_only else "medium",
+                                            "cwe": "",
+                                            "port": pr.port,
+                                            "service": pr.service_name or "",
+                                            "evidence": out_s[:800],
+                                            "description": f"Nmap NSE script '{sid}' reported a potential vulnerability indicator (safe vuln mode, brute/dos/exploit excluded).",
+                                            "recommended_fix": "Review the affected service version and confirm the finding manually before remediating or upgrading.",
+                                            "method": f"nmap --script {sid}",
                                         })
                     except Exception:
                         pass

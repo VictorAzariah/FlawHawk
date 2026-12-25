@@ -406,14 +406,100 @@ class ScanOrchestrator:
             created += 1
         return created
 
+    async def _process_nmap_nse_scripts(
+        self,
+        project_id: str,
+        run_id: str,
+        target: str,
+        ports_records: List[NmapPortRecord],
+        *,
+        category: str = "network",
+        ip_address: str = "",
+        domain: str = "",
+    ) -> int:
+        """Process Nmap NSE script outputs, flagging high-volume `http-enum` hits as likely false positives."""
+        from app.adapters.nmap_adapter import analyze_http_enum_output
+
+        created = 0
+        for p in ports_records:
+            for sc in p.scripts or []:
+                sid = (sc.get("id") or "").strip()
+                out_s = (sc.get("output") or "").strip()
+                if not sid or not out_s:
+                    continue
+                if sid == "http-enum":
+                    fp_chk = analyze_http_enum_output(out_s)
+                    if fp_chk["count"] == 0:
+                        continue
+                    title = (
+                        f"Nmap http-enum Returned {fp_chk['count']} Paths (Likely False Positive) — Port {p.port}"
+                        if fp_chk["likely_false_positive"]
+                        else f"Nmap http-enum Discovered Paths ({fp_chk['count']}) — Port {p.port}"
+                    )
+                    desc = (
+                        fp_chk["reason"]
+                        if fp_chk["likely_false_positive"]
+                        else "Nmap http-enum reported candidate web paths; verify manually."
+                    )
+                    self.findings.upsert_finding(
+                        project_id=project_id,
+                        asset=target,
+                        ip_address=ip_address,
+                        domain=domain,
+                        port=p.port,
+                        service=p.service_name or "http",
+                        title=title,
+                        description=desc,
+                        severity="informational",
+                        confidence=fp_chk["confidence"],
+                        cwe="CWE-200",
+                        evidence=out_s[:1000],
+                        affected_endpoint=f"{target}:{p.port}/{p.protocol}",
+                        detection_tool="nmap",
+                        assessment_method="nmap --script http-enum (FP-checked)",
+                        recommended_fix="Verify against a nonexistent path (soft-404 baseline) and cross-check with PathPlunderer before reporting paths as exposures.",
+                        finding_category=category,
+                        assessment_run_id=run_id,
+                    )
+                    created += 1
+                elif "vulnerable" in out_s.lower() and "not vulnerable" not in out_s.lower():
+                    likely_only = "likely vulnerable" in out_s.lower()
+                    self.findings.upsert_finding(
+                        project_id=project_id,
+                        asset=target,
+                        ip_address=ip_address,
+                        domain=domain,
+                        port=p.port,
+                        service=p.service_name or "",
+                        title=f"Nmap NSE Potential Vulnerability: {sid} (Port {p.port})",
+                        description=f"Nmap NSE script '{sid}' flagged a potential vulnerability (vuln mode; brute/dos/exploit excluded).",
+                        severity="medium" if likely_only else "high",
+                        confidence="low" if likely_only else "medium",
+                        cwe="",
+                        evidence=out_s[:1000],
+                        affected_endpoint=f"{target}:{p.port}/{p.protocol}",
+                        detection_tool="nmap",
+                        assessment_method=f"nmap --script {sid}",
+                        recommended_fix="Confirm the script indicator manually against the service configuration and patch level before remediation.",
+                        finding_category=category,
+                        assessment_run_id=run_id,
+                    )
+                    created += 1
+        return created
+
     async def _evaluate_nmap_ports_cve_intel(
         self,
         project_id: str,
         run_id: str,
         target_ip: str,
         ports_records: List[NmapPortRecord],
+        *,
+        category: str = "network",
     ) -> int:
         created = 0
+        created += await self._process_nmap_nse_scripts(
+            project_id, run_id, target_ip, ports_records, category=category, ip_address=target_ip
+        )
         for p in ports_records:
             if not (p.product or p.version or p.extrainfo or p.cpes):
                 continue
@@ -1796,6 +1882,32 @@ class ScanOrchestrator:
                                 recommended_fix=df["recommended_fix"],
                                 assessment_run_id=run_id,
                             )
+
+                    # Run scoped Nmap safe vuln NSE check (excluding brute/dos/exploit) for Web targets too
+                    nmap = NmapAdapter(self._get_custom_tool_paths().get("nmap"))
+                    if (nmap.is_available() or REDIS_URL) and self.scope_engine.check_target(req.project_id, h, "port_scan").allowed:
+                        try:
+                            extra_nmap = split_safe_custom_args(str((req.custom_tool_args or {}).get("nmap") or ""))
+                            ctx.update(phase="web_nmap_safe_vuln_nse", tool="nmap")
+                            svc_out = await self._run_nmap_phase(
+                                ctx, nmap, "service", h, ports=[p], risk_level=req.risk_level, timeout_sec=300.0, custom_nmap_args=extra_nmap or None
+                            )
+                            if svc_out is not None:
+                                svc_res, svc_hosts = svc_out
+                                self._record_evidence(
+                                    project_id=req.project_id,
+                                    task_id=ctx.task_id,
+                                    artifact_type="nmap_web_vuln_xml",
+                                    tool="nmap",
+                                    tool_version=svc_res.tool_version,
+                                    target=h,
+                                    executed_command=svc_res.command_str,
+                                    summary=f"Web port {p} safe vuln NSE exit={svc_res.exit_code}",
+                                )
+                                for nh in svc_hosts:
+                                    await self._evaluate_nmap_ports_cve_intel(req.project_id, run_id, h, nh.ports, category="web")
+                        except Exception as exc:
+                            ctx.log(f"Web Nmap safe vuln NSE skipped on {h}:{p}: {exc}", level="WARN")
 
                     res = await self._run_web_sequence(
                         ctx,

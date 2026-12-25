@@ -163,8 +163,10 @@ def test_risk_profiles_produce_distinct_commands_and_guard_high():
 
     nmap_low = build_service_enum_command("nmap", "127.0.0.1", [80, 443], risk_level="low")
     nmap_high = build_service_enum_command("nmap", "127.0.0.1", [80, 443], risk_level="high")
-    assert "vuln" not in nmap_low[nmap_low.index("--script") + 1]
-    assert "vuln" in nmap_high[nmap_high.index("--script") + 1]
+    low_expr = nmap_low[nmap_low.index("--script") + 1]
+    high_expr = nmap_high[nmap_high.index("--script") + 1]
+    assert "vuln" in low_expr and "not (dos or exploit or brute)" in low_expr
+    assert "vuln" in high_expr and "not (dos or exploit or brute)" in high_expr
 
     with pytest.raises(ValueError):
         validate_risk_request("high", False)

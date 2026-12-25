@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -272,6 +273,68 @@ def build_service_enum_command(
         "-",
         target,
     ])
+
+
+def analyze_http_enum_output(output: str, threshold: int = 10) -> Dict[str, Any]:
+    """
+    Evaluate Nmap `http-enum` NSE output for likely soft-404 / catch-all false positives.
+    High result volume (>= threshold) or overwhelmingly uniform status/description responses
+    usually indicate wildcard/SPA catch-all routing rather than real exposed paths.
+    """
+    raw = (output or "").strip()
+    if not raw:
+        return {
+            "paths": [],
+            "count": 0,
+            "likely_false_positive": False,
+            "reason": "",
+            "confidence": "medium",
+            "severity": "informational",
+        }
+
+    paths: List[str] = []
+    notes: List[str] = []
+    for ln in raw.splitlines():
+        clean = re.sub(r"^[|\s_]+", "", ln).strip()
+        if not clean.startswith("/"):
+            continue
+        m = re.match(r"^(/\S+)(?:\s*:\s*(.*))?$", clean)
+        if not m:
+            continue
+        path_val = m.group(1)
+        desc = (m.group(2) or "").strip().lower()
+        if path_val not in paths:
+            paths.append(path_val)
+            notes.append(desc)
+
+    count = len(paths)
+    likely_fp = False
+    reason = ""
+    if count >= threshold:
+        likely_fp = True
+        reason = (
+            f"Nmap http-enum returned {count} paths (>= {threshold}); high-volume http-enum "
+            "results are commonly soft-404, SPA fallback, or WAF catch-all false positives."
+        )
+    elif count >= 4:
+        non_empty = [n for n in notes if n]
+        if non_empty:
+            most_common = max(non_empty.count(val) for val in set(non_empty))
+            if most_common / len(non_empty) >= 0.8:
+                likely_fp = True
+                reason = (
+                    f"Nmap http-enum returned {count} paths with {most_common}/{len(non_empty)} "
+                    "matching the same response description; likely catch-all false positive."
+                )
+
+    return {
+        "paths": paths,
+        "count": count,
+        "likely_false_positive": likely_fp,
+        "reason": reason,
+        "confidence": "low" if likely_fp else "medium",
+        "severity": "informational",
+    }
 
 
 def parse_nmap_xml(xml_text: str) -> List[NmapHostResult]:
