@@ -400,6 +400,28 @@ export interface AIConfigPublic {
   builtin_qwen_meta?: { model_id: string; quantization: string; estimated_ram_gb: number; gguf_sources: string[]; note: string }
 }
 
+export interface AIChatMessage {
+  id: number
+  session_id: string
+  role: 'user' | 'assistant'
+  content: string
+  provider: string
+  model: string
+  task_type: string
+  created_at: string
+}
+
+export interface AIChatSession {
+  id: string
+  project_id: string
+  title: string
+  task_type: string
+  created_at: string
+  updated_at: string
+  message_count: number
+  messages?: AIChatMessage[]
+}
+
 export interface GlobalSettings {
   global_rate_limit_rps: number
   max_concurrent_tasks: number

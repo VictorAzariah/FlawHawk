@@ -105,7 +105,7 @@ export function App() {
           <FlawHawkLogo className="w-10 h-10 shrink-0" />
           <div className="min-w-0">
             <div className="text-sm font-extrabold tracking-widest text-zinc-100 uppercase leading-tight">FLAWHAWK</div>
-            <div className="text-[9px] tracking-wider text-zinc-400 uppercase leading-tight">AUTOMATED VULNERABILITY ASSESSMENT</div>
+            <div className="text-[9.5px] tracking-normal text-zinc-400 leading-tight">Security Assessment Platform</div>
           </div>
           <button
             type="button"

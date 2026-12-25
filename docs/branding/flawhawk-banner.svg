@@ -50,7 +50,7 @@
 
   <!-- Title & Tagline Typography -->
   <text x="380" y="158" fill="#FFFFFF" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="72" font-weight="800" letter-spacing="7">FLAW<tspan fill="#22D3EE">HAWK</tspan></text>
-  <text x="384" y="198" fill="#94A3B8" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="20" font-weight="600" letter-spacing="5.2">AUTOMATED VULNERABILITY ASSESSMENT</text>
+  <text x="384" y="198" fill="#94A3B8" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="22" font-weight="600" letter-spacing="2.8">Security Assessment Platform</text>
   <text x="384" y="242" fill="#E2E8F0" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="24" font-weight="500">Find the Flaw. <tspan fill="#22D3EE" font-weight="700">Prove the Risk.</tspan></text>
 
   <!-- Bottom Feature Pills -->

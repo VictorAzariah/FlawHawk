@@ -334,6 +334,29 @@ def _build_schema_statements(is_postgres: bool) -> List[str]:
             created_at TEXT NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS ai_chat_sessions (
+            id TEXT PRIMARY KEY,
+            project_id TEXT DEFAULT '',
+            title TEXT NOT NULL,
+            task_type TEXT DEFAULT 'chat',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS ai_chat_messages (
+            id {auto_pk},
+            session_id TEXT NOT NULL REFERENCES ai_chat_sessions(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            provider TEXT DEFAULT '',
+            model TEXT DEFAULT '',
+            task_type TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_session ON ai_chat_messages(session_id, id)",
     ]
 
 
@@ -919,6 +942,151 @@ class Database:
             "closed_ports": closed_ports,
             "new_assets": new_assets,
         }
+
+    def create_ai_chat_session(
+        self,
+        *,
+        title: str = "New Chat",
+        project_id: str = "",
+        task_type: str = "chat",
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        sid = session_id or f"chat-{uuid.uuid4().hex[:12]}"
+        now = utcnow_iso()
+        clean_title = (title or "New Chat").strip()[:80] or "New Chat"
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_chat_sessions (id, project_id, title, task_type, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (sid, project_id or "", clean_title, task_type or "chat", now, now),
+            )
+            row = row_to_dict(conn.execute("SELECT * FROM ai_chat_sessions WHERE id = ?", (sid,)).fetchone())
+        if row is not None:
+            row["message_count"] = 0
+            row["messages"] = []
+        return row or {
+            "id": sid,
+            "project_id": project_id or "",
+            "title": clean_title,
+            "task_type": task_type or "chat",
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+            "messages": [],
+        }
+
+    def list_ai_chat_sessions(self, project_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        with self.connection() as conn:
+            if project_id:
+                rows = rows_to_dicts(
+                    conn.execute(
+                        """
+                        SELECT s.id, s.project_id, s.title, s.task_type, s.created_at, s.updated_at,
+                               COUNT(m.id) AS message_count
+                        FROM ai_chat_sessions s
+                        LEFT JOIN ai_chat_messages m ON m.session_id = s.id
+                        WHERE s.project_id = ?
+                        GROUP BY s.id, s.project_id, s.title, s.task_type, s.created_at, s.updated_at
+                        ORDER BY s.updated_at DESC
+                        LIMIT ?
+                        """,
+                        (project_id, safe_limit),
+                    ).fetchall()
+                )
+            else:
+                rows = rows_to_dicts(
+                    conn.execute(
+                        """
+                        SELECT s.id, s.project_id, s.title, s.task_type, s.created_at, s.updated_at,
+                               COUNT(m.id) AS message_count
+                        FROM ai_chat_sessions s
+                        LEFT JOIN ai_chat_messages m ON m.session_id = s.id
+                        GROUP BY s.id, s.project_id, s.title, s.task_type, s.created_at, s.updated_at
+                        ORDER BY s.updated_at DESC
+                        LIMIT ?
+                        """,
+                        (safe_limit,),
+                    ).fetchall()
+                )
+        for r in rows:
+            r["message_count"] = int(r.get("message_count") or 0)
+        return rows
+
+    def get_ai_chat_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            session = row_to_dict(conn.execute("SELECT * FROM ai_chat_sessions WHERE id = ?", (session_id,)).fetchone())
+            if not session:
+                return None
+            msgs = rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM ai_chat_messages WHERE session_id = ? ORDER BY id ASC",
+                    (session_id,),
+                ).fetchall()
+            )
+        session["messages"] = msgs
+        session["message_count"] = len(msgs)
+        return session
+
+    def append_ai_chat_message(
+        self,
+        *,
+        session_id: str,
+        role: str,
+        content: str,
+        provider: str = "",
+        model: str = "",
+        task_type: str = "",
+    ) -> Dict[str, Any]:
+        now = utcnow_iso()
+        safe_role = role if role in ("user", "assistant") else "assistant"
+        with self.connection() as conn:
+            if conn.is_postgres:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ai_chat_messages (session_id, role, content, provider, model, task_type, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (session_id, safe_role, content, provider or "", model or "", task_type or "", now),
+                )
+                inserted = cur.fetchone()
+                msg_id = int(inserted["id"]) if inserted else 0
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ai_chat_messages (session_id, role, content, provider, model, task_type, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (session_id, safe_role, content, provider or "", model or "", task_type or "", now),
+                )
+                msg_id = int(cur.lastrowid or 0)
+            conn.execute("UPDATE ai_chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+        return {
+            "id": msg_id,
+            "session_id": session_id,
+            "role": safe_role,
+            "content": content,
+            "provider": provider or "",
+            "model": model or "",
+            "task_type": task_type or "",
+            "created_at": now,
+        }
+
+    def delete_ai_chat_session(self, session_id: str) -> bool:
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM ai_chat_sessions WHERE id = ?", (session_id,))
+            return (cur.rowcount or 0) > 0
+
+    def clear_ai_chat_sessions(self, project_id: Optional[str] = None) -> int:
+        with self.connection() as conn:
+            if project_id:
+                cur = conn.execute("DELETE FROM ai_chat_sessions WHERE project_id = ?", (project_id,))
+            else:
+                cur = conn.execute("DELETE FROM ai_chat_sessions")
+            return int(cur.rowcount or 0)
 
 
 def row_to_dict(row: Any) -> Optional[Dict[str, Any]]:

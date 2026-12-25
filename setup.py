@@ -85,7 +85,7 @@ eg_pkgs = find_packages(where="backend/vendor/endpointgalaxy", include=["endpoin
 setup(
     name="flawhawk",
     version="2.2.0",
-    description="FlawHawk — Automated Vulnerability Assessment — Find the Flaw. Prove the Risk.",
+    description="FlawHawk — Security Assessment Platform — Find the Flaw. Prove the Risk.",
     long_description=(ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else "",
     long_description_content_type="text/markdown",
     license="MIT",

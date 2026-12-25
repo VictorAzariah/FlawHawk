@@ -449,7 +449,14 @@ class AIAnalyzeRequest(BaseModel):
     task_id: Optional[str] = None
     raw_text: Optional[str] = None
     question: Optional[str] = None
+    session_id: Optional[str] = None
     confirm_external_transmission: bool = False
+
+
+class AIChatSessionCreate(BaseModel):
+    title: str = Field(default="New Chat", max_length=120)
+    project_id: Optional[str] = ""
+    task_type: str = "chat"
 
 
 class GlobalSettingsUpdate(BaseModel):

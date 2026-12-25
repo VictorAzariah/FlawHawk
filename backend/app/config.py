@@ -12,7 +12,7 @@ from typing import Dict, List, Optional
 APP_NAME = "FlawHawk"
 APP_VERSION = "2.2.0"
 APP_TAGLINE = "Find the Flaw. Prove the Risk."
-APP_SUBTITLE = "Automated Vulnerability Assessment"
+APP_SUBTITLE = "Security Assessment Platform"
 
 _APP_DIR = Path(__file__).resolve().parent
 _CANDIDATE_SRC_ROOT = _APP_DIR.parents[1]

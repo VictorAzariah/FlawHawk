@@ -47,7 +47,7 @@
   </g>
 
   <text x="445" y="255" fill="#FFFFFF" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="84" font-weight="800" letter-spacing="8">FLAW<tspan fill="#22D3EE">HAWK</tspan></text>
-  <text x="450" y="302" fill="#94A3B8" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="22" font-weight="600" letter-spacing="6">AUTOMATED VULNERABILITY ASSESSMENT</text>
+  <text x="450" y="302" fill="#94A3B8" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="24" font-weight="600" letter-spacing="3.2">Security Assessment Platform</text>
   <text x="450" y="358" fill="#E2E8F0" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="28" font-weight="500">Find the Flaw. <tspan fill="#22D3EE" font-weight="700">Prove the Risk.</tspan></text>
 
   <g transform="translate(450, 410)" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="600">

@@ -1,4 +1,5 @@
 import type {
+  AIChatSession,
   AIConfigPublic,
   ApiAssessmentRecord,
   Asset,
@@ -220,8 +221,24 @@ export const api = {
     }),
   testOpenRouter: () =>
     request<{ connected: boolean; error: string | null; usage?: number; limit?: number }>('/api/ai/test/openrouter', { method: 'POST' }),
+  listAISessions: (projectId = '') =>
+    request<AIChatSession[]>(projectId ? `/api/ai/sessions?project_id=${encodeURIComponent(projectId)}` : '/api/ai/sessions'),
+  createAISession: (body: { title?: string; project_id?: string; task_type?: string }) =>
+    request<AIChatSession>('/api/ai/sessions', { method: 'POST', body: JSON.stringify(body) }),
+  getAISession: (sessionId: string) =>
+    request<AIChatSession>(`/api/ai/sessions/${encodeURIComponent(sessionId)}`),
+  deleteAISession: (sessionId: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/ai/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+  clearAISessions: (projectId = '') =>
+    request<{ deleted_count: number }>(
+      projectId ? `/api/ai/sessions?project_id=${encodeURIComponent(projectId)}` : '/api/ai/sessions',
+      { method: 'DELETE' },
+    ),
   analyzeWithAI: (body: Record<string, unknown>) =>
-    request<{ provider: string; model: string; response: string }>('/api/ai/analyze', { method: 'POST', body: JSON.stringify(body) }),
+    request<{ provider: string; model: string; response: string; session_id?: string; session_title?: string; message_count?: number }>(
+      '/api/ai/analyze',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
 
   getSettings: () => request<GlobalSettings>('/api/settings'),
   updateSettings: (body: GlobalSettings) =>

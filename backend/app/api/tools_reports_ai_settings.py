@@ -13,6 +13,7 @@ from app.adapters.web_tools import build_validated_custom_command, get_tool_pres
 from app.core.database import row_to_dict
 from app.models.schemas import (
     AIAnalyzeRequest,
+    AIChatSessionCreate,
     AIConfigUpdate,
     CustomCommandPreviewRequest,
     EmailConfigUpdate,
@@ -291,6 +292,50 @@ async def api_test_openrouter(request: Request) -> Dict[str, Any]:
     return await request.app.state.container.ai.test_openrouter()
 
 
+def _make_chat_title(question: Optional[str], task_type: str) -> str:
+    raw = (question or "").strip() or f"{task_type.replace('_', ' ').title()} Analysis"
+    single_line = " ".join(raw.split())
+    return (single_line[:69] + "...") if len(single_line) > 72 else single_line
+
+
+@ai_router.get("/sessions")
+async def api_list_ai_sessions(request: Request, project_id: str = "") -> list[Dict[str, Any]]:
+    return request.app.state.container.db.list_ai_chat_sessions(project_id=project_id.strip() or None)
+
+
+@ai_router.post("/sessions")
+async def api_create_ai_session(payload: AIChatSessionCreate, request: Request) -> Dict[str, Any]:
+    c = request.app.state.container
+    safe_title = c.ai.sanitize_text(payload.title.strip() or "New Chat")[:80] or "New Chat"
+    return c.db.create_ai_chat_session(
+        title=safe_title,
+        project_id=(payload.project_id or "").strip(),
+        task_type=payload.task_type or "chat",
+    )
+
+
+@ai_router.get("/sessions/{session_id}")
+async def api_get_ai_session(session_id: str, request: Request) -> Dict[str, Any]:
+    session = request.app.state.container.db.get_ai_chat_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="AI chat session not found.")
+    return session
+
+
+@ai_router.delete("/sessions/{session_id}")
+async def api_delete_ai_session(session_id: str, request: Request) -> Dict[str, Any]:
+    deleted = request.app.state.container.db.delete_ai_chat_session(session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="AI chat session not found.")
+    return {"deleted": True, "id": session_id}
+
+
+@ai_router.delete("/sessions")
+async def api_clear_ai_sessions(request: Request, project_id: str = "") -> Dict[str, Any]:
+    count = request.app.state.container.db.clear_ai_chat_sessions(project_id=project_id.strip() or None)
+    return {"deleted_count": count}
+
+
 @ai_router.post("/analyze")
 @ai_router.post("/chat")
 async def api_ai_analyze(payload: AIAnalyzeRequest, request: Request) -> Dict[str, Any]:
@@ -319,10 +364,76 @@ async def api_ai_analyze(payload: AIAnalyzeRequest, request: Request) -> Dict[st
 
     if not context_parts:
         raise HTTPException(status_code=400, detail="Provide finding_id, task_id, project_id, raw_text, or question.")
+
+    cfg = c.ai.get_config_public()
+    if cfg["master_ai_disabled"] or cfg["provider"] == "none":
+        raise HTTPException(status_code=400, detail="AI features are currently disabled. FlawHawk operates deterministically without AI.")
+    if cfg["local_ai_only"] and cfg["provider"] == "openrouter":
+        raise HTTPException(status_code=400, detail="Local AI Only Privacy Mode is enabled. External cloud AI (OpenRouter) is blocked.")
+    if cfg["provider"] == "openrouter" and not cfg["openrouter_disclosure_accepted"] and not payload.confirm_external_transmission:
+        raise HTTPException(
+            status_code=400,
+            detail="OpenRouter external data transmission disclosure has not been acknowledged. Confirm external transmission before sending target context.",
+        )
+
+    user_text = c.ai.sanitize_text(
+        (payload.question or "").strip() or f"Run {payload.task_type.replace('_', ' ')} analysis"
+    )
+    existing = c.db.get_ai_chat_session(payload.session_id) if payload.session_id else None
+    if existing:
+        session_id = existing["id"]
+        session_title = existing["title"]
+        history = existing.get("messages") or []
+    else:
+        session_title = c.ai.sanitize_text(_make_chat_title(payload.question, payload.task_type))
+        created = c.db.create_ai_chat_session(
+            title=session_title,
+            project_id=(payload.project_id or "").strip(),
+            task_type=payload.task_type,
+        )
+        session_id = created["id"]
+        history = []
+
+    c.db.append_ai_chat_message(
+        session_id=session_id,
+        role="user",
+        content=user_text,
+        task_type=payload.task_type,
+    )
     try:
-        return await c.ai.analyze(payload, "\n\n".join(context_parts))
-    except (ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        res = await c.ai.analyze(payload, "\n\n".join(context_parts), history=history)
+        safe_reply = c.ai.sanitize_text(res.get("response") or "")
+        c.db.append_ai_chat_message(
+            session_id=session_id,
+            role="assistant",
+            content=safe_reply,
+            provider=str(res.get("provider") or ""),
+            model=str(res.get("model") or ""),
+            task_type=payload.task_type,
+        )
+        res["response"] = safe_reply
+        res["session_id"] = session_id
+        res["session_title"] = session_title
+        res["message_count"] = len(history) + 2
+        return res
+    except ValueError as exc:
+        c.db.append_ai_chat_message(
+            session_id=session_id,
+            role="assistant",
+            content=f"Error: {c.ai.sanitize_text(str(exc))}",
+            provider="error",
+            task_type=payload.task_type,
+        )
+        raise HTTPException(status_code=400, detail=str(exc), headers={"X-FlawHawk-Session-Id": session_id})
+    except RuntimeError as exc:
+        c.db.append_ai_chat_message(
+            session_id=session_id,
+            role="assistant",
+            content=f"Error: {c.ai.sanitize_text(str(exc))}",
+            provider="error",
+            task_type=payload.task_type,
+        )
+        raise HTTPException(status_code=400, detail=str(exc), headers={"X-FlawHawk-Session-Id": session_id})
 
 
 @settings_router.get("/settings")

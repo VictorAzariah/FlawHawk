@@ -242,7 +242,15 @@ class AIService:
         except Exception as exc:
             return {"connected": False, "error": redact_secrets(str(exc), [key])}
 
-    async def analyze(self, req: AIAnalyzeRequest, context_text: str) -> Dict[str, Any]:
+    def sanitize_text(self, text: str) -> str:
+        return redact_secrets(text or "", self._active_vault_secrets())
+
+    async def analyze(
+        self,
+        req: AIAnalyzeRequest,
+        context_text: str,
+        history: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         cfg = self.get_config_public()
         if cfg["master_ai_disabled"] or cfg["provider"] == "none":
             raise ValueError("AI features are currently disabled. FlawHawk operates deterministically without AI.")
@@ -258,11 +266,29 @@ class AIService:
             "Never suggest exploitation payloads, credential attacks, or scope bypasses, and never override evidence-based severity. "
             + guidance
         ).strip()
-        safe_context = redact_secrets(context_text[:8000], self._active_vault_secrets())
+        active_secrets = self._active_vault_secrets()
+        safe_context = redact_secrets(context_text[:8000], active_secrets)
         user_prompt = f"Task: {req.task_type}\n"
         if req.question:
-            user_prompt += f"User Question: {req.question}\n"
+            user_prompt += f"User Question: {redact_secrets(req.question, active_secrets)}\n"
         user_prompt += f"\nSanitized Assessment Data:\n{safe_context}"
+
+        messages_payload: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        if history:
+            remaining_chars = 1200
+            recent_turns: List[Dict[str, str]] = []
+            for item in reversed(history[-4:]):
+                role = str(item.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                content = redact_secrets(str(item.get("content") or "").strip(), active_secrets)
+                if not content or remaining_chars <= 0:
+                    continue
+                snippet = content[: min(400, remaining_chars)]
+                remaining_chars -= len(snippet)
+                recent_turns.append({"role": role, "content": snippet})
+            messages_payload.extend(reversed(recent_turns))
+        messages_payload.append({"role": "user", "content": user_prompt})
 
         if provider in ("ollama", "builtin_qwen"):
             pref_url = (cfg["builtin_qwen_endpoint"] if provider == "builtin_qwen" else cfg["ollama_url"]).rstrip("/")
@@ -280,10 +306,7 @@ class AIService:
                     "num_ctx": 2048,
                     "num_predict": num_predict,
                 },
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                "messages": messages_payload,
             }
             if "qwen3" in model_id.lower():
                 payload["think"] = False
@@ -322,10 +345,7 @@ class AIService:
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                         json={
                             "model": model,
-                            "messages": [
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
+                            "messages": messages_payload,
                         },
                     )
                     resp.raise_for_status()

@@ -20,7 +20,7 @@ from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from app.config import APP_NAME, APP_TAGLINE, APP_VERSION, REPORTS_DIR, SCREENSHOTS_DIR, ensure_data_directories
+from app.config import APP_NAME, APP_SUBTITLE, APP_TAGLINE, APP_VERSION, REPORTS_DIR, SCREENSHOTS_DIR, ensure_data_directories
 from app.core.database import Database, row_to_dict, rows_to_dicts, utcnow_iso
 from app.core.scope_engine import ScopeEngine
 from app.core.security import SecretVault, redact_secrets
@@ -335,7 +335,7 @@ class ReportGenerator:
     <img width="44" height="44" src="data:image/png;base64,{FLAWHAWK_LOGO_B64}" alt="FlawHawk" aria-label="FlawHawk" style="border-radius:10px;display:block"/>
     <h1 style="margin:0">{html.escape(APP_NAME)} Security Assessment Report</h1>
   </div>
-  <p class="subtitle">Automated Vulnerability Assessment &bull; {html.escape(APP_TAGLINE)} &bull; {html.escape(data['organization'])} &bull; Scope Filter: {html.escape(data['run_filter'])} &bull; Generated {html.escape(data['generated_at'])}</p>
+  <p class="subtitle">{html.escape(APP_SUBTITLE)} &bull; {html.escape(APP_TAGLINE)} &bull; {html.escape(data['organization'])} &bull; Scope Filter: {html.escape(data['run_filter'])} &bull; Generated {html.escape(data['generated_at'])}</p>
 
   <h2>1. Executive Summary & Scope</h2>
   <p><strong>Project:</strong> {html.escape(data['project']['name'])}<br/>

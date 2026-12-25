@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/branding/flawhawk-hero.gif" alt="FlawHawk — Automated Vulnerability Assessment" width="100%" />
+  <img src="docs/branding/flawhawk-hero.gif" alt="FlawHawk — Security Assessment Platform" width="100%" />
 
   <br/><br/>
 
