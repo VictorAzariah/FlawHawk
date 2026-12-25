@@ -2309,37 +2309,109 @@ class ScanOrchestrator:
         )
         return {"run_id": run_id, "task_ids": [tid]}
 
-    # --- 9-STAGE RED TEAM RECONNAISSANCE WORKFLOW ---
+    # --- PHASED RED TEAM RECON -> NETWORK -> WEB -> CONSOLIDATION WORKFLOW ---
     def launch_redteam_recon(self, req: RedTeamReconRequest) -> Dict[str, Any]:
         self._require_valid_project(req.project_id)
         validate_risk_request(req.risk_level, req.approve_high_risk_intrusive)
         domains = sorted({d.strip().lower().rstrip(".") for d in ([req.primary_domain] + req.additional_domains) if d.strip()})
-        run_id = self._create_run(req.project_id, "redteam", len(domains), f"Red Team 9-Stage Recon for {req.company_name or req.primary_domain}", risk_level=req.risk_level)
+        run_id = self._create_run(
+            req.project_id,
+            "redteam",
+            len(domains) + len(req.company_ip_ranges),
+            f"Red Team Phased Assessment for {req.company_name or req.primary_domain}",
+            risk_level=req.risk_level,
+        )
 
         async def _runner(ctx: TaskContext) -> Dict[str, Any]:
+            import ipaddress
+            import socket
+
             try:
                 stages_completed: List[str] = []
-                # Stage 1: Scope Confirmation
-                ctx.update(phase="stage1_scope_confirmation", status="running")
+                phase_summaries: List[Dict[str, Any]] = []
+                open_ports_by_host: Dict[str, List[int]] = {}
+                network_checks_by_host: Dict[str, List[str]] = {}
+                web_apps_discovered: List[Dict[str, Any]] = []
+                web_apps_assessed: List[str] = []
+                skipped_reasons: List[str] = []
+
+                def _record_phase(phase_id: str, name: str, status: str, detail: str, **metrics: Any) -> None:
+                    entry: Dict[str, Any] = {"phase": phase_id, "name": name, "status": status, "detail": detail}
+                    if metrics:
+                        entry["metrics"] = metrics
+                    phase_summaries.append(entry)
+                    ctx.log(f"[{phase_id}] {name} -> {status}: {detail}")
+
+                # Phase 1: Scope Confirmation (domains + optional authorized IP/CIDR list)
+                ctx.update(phase="phase1_scope_confirmation", status="running")
                 stages_completed.append("1_scope_confirmation")
 
                 company_label = req.company_name.strip() or req.primary_domain.strip()
+                primary_dom = req.primary_domain.strip().lower().rstrip(".")
                 company_id = self.assets.upsert_asset(
                     project_id=req.project_id,
                     asset_type="domain",
-                    value=req.primary_domain.strip().lower(),
-                    domain=req.primary_domain.strip().lower(),
-                    verification_status="verified" if self.scope_engine.check_target(req.project_id, req.primary_domain, "subdomain_passive").allowed else "unverified",
+                    value=primary_dom,
+                    domain=primary_dom,
+                    verification_status="verified" if self.scope_engine.check_target(req.project_id, primary_dom, "subdomain_passive").allowed else "unverified",
                     discovery_source="redteam_primary",
                     metadata={"company_name": company_label, "cloud_scope_notes": req.cloud_scope_notes},
                 )
 
-                # Stage 2: Passive Reconnaissance (CT + DNS + EndpointGalaxy)
-                ctx.update(phase="stage2_passive_reconnaissance")
-                eg = EndpointGalaxyAdapter(self._get_custom_tool_paths().get("endpoint_galaxy"))
-                summary_domains: List[Dict[str, Any]] = []
                 discovered_verified_ips: List[str] = []
-                discovered_verified_urls: List[str] = []
+                ip_asset_ids: Dict[str, str] = {}
+                for raw_rng in req.company_ip_ranges:
+                    token = (raw_rng or "").strip()
+                    if not token:
+                        continue
+                    try:
+                        if "/" in token:
+                            net = ipaddress.ip_network(token, strict=False)
+                            hosts = [str(h) for h in list(net.hosts())[:64]] or [str(net.network_address)]
+                        else:
+                            hosts = [str(ipaddress.ip_address(token))]
+                    except ValueError:
+                        skipped_reasons.append(f"Ignored invalid IP/CIDR input: {token}")
+                        continue
+                    for ip_str in hosts:
+                        in_scope = self.scope_engine.check_target(req.project_id, ip_str, "port_scan").allowed
+                        aid = self.assets.upsert_asset(
+                            project_id=req.project_id,
+                            asset_type="ip",
+                            value=ip_str,
+                            ip_address=ip_str,
+                            verification_status="verified" if in_scope else "unverified",
+                            discovery_source="redteam_scope_ip",
+                        )
+                        if in_scope and ip_str not in discovered_verified_ips:
+                            discovered_verified_ips.append(ip_str)
+                            ip_asset_ids[ip_str] = aid
+                _record_phase(
+                    "phase1",
+                    "Scope Confirmation",
+                    "completed",
+                    f"{len(domains)} domain(s), {len(discovered_verified_ips)} pre-scoped IP(s) queued.",
+                    domains=len(domains),
+                    pre_scoped_ips=len(discovered_verified_ips),
+                )
+
+                # Phase 2: Passive Reconnaissance & Asset Correlation
+                ctx.update(phase="phase2_passive_reconnaissance")
+                custom_p = self._get_custom_tool_paths()
+                eg = EndpointGalaxyAdapter(custom_p.get("endpoint_galaxy"))
+                summary_domains: List[Dict[str, Any]] = []
+                discovered_verified_domains: List[str] = []
+
+                def _resolve_a_records(hostname: str) -> List[str]:
+                    ips: List[str] = []
+                    try:
+                        for info in socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP):
+                            ip = info[4][0]
+                            if ip and ip not in ips:
+                                ips.append(ip)
+                    except OSError:
+                        pass
+                    return ips
 
                 for dom in domains:
                     await ctx.checkpoint()
@@ -2353,8 +2425,6 @@ class ScanOrchestrator:
                     cloud_dns = await self.cloud_assessor.inspect_domain_cloud_dns(dom)
 
                     all_sub_set = sorted(set(disc["discovered_subdomains"]) | set(eg_data.get("subdomains") or []))
-                    # Optional Subfinder / Amass / dnsx passive enrichment (local or Docker worker-web)
-                    custom_p = self._get_custom_tool_paths()
                     sub_bin = _find(["subfinder"], custom_p.get("subfinder"))
                     if sub_bin:
                         try:
@@ -2400,15 +2470,7 @@ class ScanOrchestrator:
                                 self.db.record_tool_execution("dnsx", status="completed")
                         except Exception:
                             pass
-                    summary_domains.append({
-                        "domain": dom,
-                        "subdomains_found": len(all_sub_set),
-                        "cloud_indicators": cloud_dns["cloud_indicators"],
-                        "axfr_allowed": dns_sec["axfr_allowed"],
-                        "dnsx_records": len(dnsx_records),
-                    })
 
-                    # Stage 3 & 4: Active Approval Gate + Asset Correlation
                     dom_in_scope = self.scope_engine.check_target(req.project_id, dom, "web_assessment").allowed
                     dom_id = self.assets.upsert_asset(
                         project_id=req.project_id,
@@ -2420,8 +2482,8 @@ class ScanOrchestrator:
                     )
                     if dom_id != company_id:
                         self.assets.add_edge(req.project_id, company_id, dom_id, "owns_domain")
-                    if dom_in_scope and req.approve_active_recon:
-                        discovered_verified_urls.append(f"https://{dom}")
+                    if dom_in_scope and dom not in discovered_verified_domains:
+                        discovered_verified_domains.append(dom)
 
                     for df in dns_sec.get("findings") or []:
                         self.findings.upsert_finding(
@@ -2441,8 +2503,10 @@ class ScanOrchestrator:
                             assessment_run_id=run_id,
                         )
 
+                    already_resolved = set()
                     for item in disc["resolved_subdomains"]:
-                        sub = item["subdomain"]
+                        sub = item["subdomain"].lower().rstrip(".")
+                        already_resolved.add(sub)
                         in_scope = self.scope_engine.check_target(req.project_id, sub, "web_assessment").allowed
                         sub_id = self.assets.upsert_asset(
                             project_id=req.project_id,
@@ -2454,6 +2518,8 @@ class ScanOrchestrator:
                             metadata={"records": item["records"]},
                         )
                         self.assets.add_edge(req.project_id, dom_id, sub_id, "has_subdomain")
+                        if in_scope and sub not in discovered_verified_domains:
+                            discovered_verified_domains.append(sub)
                         for ip in item["ips"]:
                             ip_in_scope = self.scope_engine.check_target(req.project_id, ip, "port_scan").allowed
                             ip_id = self.assets.upsert_asset(
@@ -2467,6 +2533,39 @@ class ScanOrchestrator:
                             self.assets.add_edge(req.project_id, sub_id, ip_id, "resolves_to")
                             if ip_in_scope and ip not in discovered_verified_ips:
                                 discovered_verified_ips.append(ip)
+                                ip_asset_ids[ip] = ip_id
+
+                    # Also resolve newly discovered Subfinder / Amass / EndpointGalaxy subdomains (capped cleanly)
+                    extra_subs = [s for s in all_sub_set if s.lower().rstrip(".") not in already_resolved][:60]
+                    for sub in extra_subs:
+                        in_scope = self.scope_engine.check_target(req.project_id, sub, "web_assessment").allowed
+                        sub_id = self.assets.upsert_asset(
+                            project_id=req.project_id,
+                            asset_type="subdomain",
+                            value=sub,
+                            domain=sub,
+                            verification_status="verified" if in_scope else "unverified",
+                            discovery_source="redteam_passive_enrich",
+                        )
+                        self.assets.add_edge(req.project_id, dom_id, sub_id, "has_subdomain")
+                        if in_scope:
+                            if sub not in discovered_verified_domains:
+                                discovered_verified_domains.append(sub)
+                            ips = await asyncio.to_thread(_resolve_a_records, sub)
+                            for ip in ips:
+                                ip_in_scope = self.scope_engine.check_target(req.project_id, ip, "port_scan").allowed
+                                ip_id = self.assets.upsert_asset(
+                                    project_id=req.project_id,
+                                    asset_type="ip",
+                                    value=ip,
+                                    ip_address=ip,
+                                    verification_status="verified" if ip_in_scope else "unverified",
+                                    discovery_source="redteam_dns_enrich",
+                                )
+                                self.assets.add_edge(req.project_id, sub_id, ip_id, "resolves_to")
+                                if ip_in_scope and ip not in discovered_verified_ips:
+                                    discovered_verified_ips.append(ip)
+                                    ip_asset_ids[ip] = ip_id
 
                     for ind in cloud_dns["cloud_indicators"]:
                         cid = self.assets.upsert_asset(
@@ -2480,46 +2579,344 @@ class ScanOrchestrator:
                         )
                         self.assets.add_edge(req.project_id, dom_id, cid, "points_to_cloud")
 
+                    summary_domains.append({
+                        "domain": dom,
+                        "subdomains_found": len(all_sub_set),
+                        "cloud_indicators": cloud_dns["cloud_indicators"],
+                        "axfr_allowed": dns_sec["axfr_allowed"],
+                        "dnsx_records": len(dnsx_records),
+                    })
+
                 stages_completed.extend(["2_passive_reconnaissance", "3_active_approval_gate", "4_asset_correlation"])
+                _record_phase(
+                    "phase2",
+                    "Passive Reconnaissance & Attack Surface Discovery",
+                    "completed",
+                    f"Analyzed {len(summary_domains)} domain(s); {len(discovered_verified_domains)} verified host(s), {len(discovered_verified_ips)} verified in-scope IP(s).",
+                    verified_hosts=len(discovered_verified_domains),
+                    verified_ips=len(discovered_verified_ips),
+                )
 
-                # Stage 5 & 6: Service Discovery & Security Assessment (ONLY on verified in-scope targets if approved)
-                if req.approve_active_recon:
-                    ctx.update(phase="stage5_6_approved_assessment")
-                    if req.run_network_audit and discovered_verified_ips:
-                        net_res = await self.network_assessor.audit_targets(ctx, req.project_id, discovered_verified_ips[:10], risk_level=req.risk_level)
-                        for hr in net_res:
-                            for f in hr["findings"]:
-                                self.findings.upsert_finding(
-                                    project_id=req.project_id,
-                                    asset=hr["target"],
-                                    ip_address=hr["target"],
-                                    port=f.get("port"),
-                                    service=f.get("service", ""),
-                                    title=f["title"],
-                                    description=f["description"],
-                                    severity=f["severity"],
-                                    confidence=f["confidence"],
-                                    cwe=f.get("cwe", ""),
-                                    evidence=f["evidence"],
-                                    affected_endpoint=f"{hr['target']}:{f.get('port', '')}",
-                                    detection_tool="flawhawk_network_assessor",
-                                    assessment_method=f.get("method", "Non-destructive Protocol Audit"),
-                                    recommended_fix=f["recommended_fix"],
-                                    finding_category="redteam",
-                                    assessment_run_id=run_id,
+                if not req.approve_active_recon:
+                    _record_phase("phase3", "Active Approval Gate", "gated", "Passive recon only; approve Stage 3 to chain port discovery, per-port network audit, and web checks.")
+                    _record_phase("phase4", "Port Discovery & Service Enumeration", "skipped", "Awaiting Stage 3 approval.")
+                    _record_phase("phase5", "Per-Port Network Service Assessment", "skipped", "Awaiting Stage 3 approval.")
+                    _record_phase("phase6", "All-Port Web App Discovery", "skipped", "Awaiting Stage 3 approval.")
+                    _record_phase("phase7", "Non-Destructive Web & Vulnerability Assessment", "skipped", "Awaiting Stage 3 approval.")
+                else:
+                    _record_phase("phase3", "Active Approval Gate", "completed", f"Approved for {len(discovered_verified_ips)} verified in-scope IP(s) and {len(discovered_verified_domains)} host(s).")
+
+                    # Phase 4: Port Discovery & Service Enumeration (smart: deduplicated IPs, skip closed hosts)
+                    target_ips = discovered_verified_ips[:15]
+                    port_services_by_host: Dict[str, Dict[int, str]] = {}
+                    nmap = NmapAdapter(custom_p.get("nmap"))
+                    eff_proxy = self.burp.get_active_proxy_url() if self.burp else ""
+                    extra_nmap = split_safe_custom_args(str((req.custom_tool_args or {}).get("nmap") or ""))
+
+                    if req.run_network_audit and target_ips:
+                        ctx.update(phase="phase4_port_and_service_discovery", tool="nmap")
+                        for target_ip in target_ips:
+                            await ctx.checkpoint({"phase": "redteam_port_discovery", "target": target_ip})
+                            ip_asset_id = ip_asset_ids.get(target_ip) or self.assets.upsert_asset(
+                                project_id=req.project_id,
+                                asset_type="ip",
+                                value=target_ip,
+                                ip_address=target_ip,
+                                verification_status="verified",
+                                discovery_source="redteam_verified",
+                            )
+                            discovered_tcp_ports: List[int] = []
+                            port_services: Dict[int, str] = {}
+
+                            if nmap.is_available() or REDIS_URL:
+                                tcp_out = await self._run_nmap_phase(
+                                    ctx, nmap, "tcp", target_ip, profile=req.nmap_profile, rate_pps=req.rate_pps,
+                                    timeout_sec=1800.0, risk_level=req.risk_level, custom_nmap_args=extra_nmap or None,
                                 )
-                    if req.run_web_assessment and discovered_verified_urls:
-                        for vu in discovered_verified_urls[:5]:
-                            await self._run_web_sequence(ctx, req.project_id, run_id, vu, domain=urlparse(vu).hostname or "", run_dir=False, run_nuclei=True, risk_level=req.risk_level)
-                    stages_completed.extend(["5_service_discovery", "6_security_assessment"])
+                                if tcp_out is not None:
+                                    tcp_res, tcp_hosts = tcp_out
+                                    self._record_evidence(
+                                        project_id=req.project_id,
+                                        task_id=ctx.task_id,
+                                        artifact_type="nmap_tcp_xml",
+                                        tool="nmap",
+                                        tool_version=tcp_res.tool_version,
+                                        target=target_ip,
+                                        executed_command=tcp_res.command_str,
+                                        summary=f"Exit={tcp_res.exit_code}, hosts={len(tcp_hosts)}",
+                                    )
+                                    for h in tcp_hosts:
+                                        for p in h.ports:
+                                            if p.state == "open":
+                                                discovered_tcp_ports.append(p.port)
+                                                self.db.upsert_discovered_port(
+                                                    project_id=req.project_id,
+                                                    assessment_run_id=run_id,
+                                                    ip_address=target_ip,
+                                                    port=p.port,
+                                                    protocol="tcp",
+                                                    state="open",
+                                                    nmap_service=p.service_name,
+                                                    web_status="pending",
+                                                )
+                                                svc_id = self.assets.upsert_asset(
+                                                    project_id=req.project_id,
+                                                    asset_type="service",
+                                                    value=f"{target_ip}:{p.port}/tcp",
+                                                    ip_address=target_ip,
+                                                    port=p.port,
+                                                    protocol="tcp",
+                                                    service_name=p.service_name,
+                                                    discovery_source="redteam_nmap_tcp",
+                                                )
+                                                self.assets.add_edge(req.project_id, ip_asset_id, svc_id, "exposes_service")
 
-                # Stage 7-9: Consolidation, Evidence, Report readiness
+                                discovered_tcp_ports = sorted(set(discovered_tcp_ports))
+                                if req.run_service_enum and discovered_tcp_ports:
+                                    svc_out = await self._run_nmap_phase(
+                                        ctx, nmap, "service", target_ip, ports=discovered_tcp_ports,
+                                        rate_pps=req.rate_pps, timeout_sec=900.0, risk_level=req.risk_level,
+                                        custom_nmap_args=extra_nmap or None,
+                                    )
+                                    if svc_out is not None:
+                                        _, svc_hosts = svc_out
+                                        for h in svc_hosts:
+                                            await self._evaluate_nmap_ports_cve_intel(req.project_id, run_id, target_ip, h.ports)
+                                            for p in h.ports:
+                                                port_services[p.port] = p.service_name
+                                                svc_ver = f"{p.product} {p.version}".strip()
+                                                self.db.upsert_discovered_port(
+                                                    project_id=req.project_id,
+                                                    assessment_run_id=run_id,
+                                                    ip_address=target_ip,
+                                                    port=p.port,
+                                                    protocol="tcp",
+                                                    state=p.state,
+                                                    nmap_service=p.service_name,
+                                                    nmap_version=svc_ver,
+                                                    web_status="pending",
+                                                )
+                                                svc_id = self.assets.upsert_asset(
+                                                    project_id=req.project_id,
+                                                    asset_type="service",
+                                                    value=f"{target_ip}:{p.port}/tcp",
+                                                    ip_address=target_ip,
+                                                    port=p.port,
+                                                    protocol="tcp",
+                                                    service_name=p.service_name,
+                                                    service_version=svc_ver,
+                                                    discovery_source="redteam_nmap_svc",
+                                                )
+                                                self.assets.add_edge(req.project_id, ip_asset_id, svc_id, "exposes_service")
+                            else:
+                                skipped_reasons.append(f"Nmap unavailable for {target_ip}; fell back to targeted protocol checks.")
+
+                            open_ports_by_host[target_ip] = discovered_tcp_ports
+                            port_services_by_host[target_ip] = port_services
+                            ctx.update(ports_discovered=sum(len(v) for v in open_ports_by_host.values()))
+
+                        total_open = sum(len(v) for v in open_ports_by_host.values())
+                        _record_phase(
+                            "phase4",
+                            "Port Discovery & Service Enumeration",
+                            "completed",
+                            f"Scanned {len(target_ips)} IP(s) ({req.nmap_profile}); found {total_open} open TCP port(s).",
+                            hosts_scanned=len(target_ips),
+                            open_ports=total_open,
+                        )
+                        stages_completed.append("5_service_discovery")
+
+                        # Phase 5: Per-Port Network Service Assessment (only on discovered open ports!)
+                        ctx.update(phase="phase5_per_port_network_audit", tool="flawhawk_network_assessor")
+                        net_findings_total = 0
+                        for target_ip in target_ips:
+                            await ctx.checkpoint()
+                            open_ports = open_ports_by_host.get(target_ip) or []
+                            if (nmap.is_available() or REDIS_URL) and not open_ports:
+                                skipped_reasons.append(f"Skipped network audit on {target_ip}: 0 open TCP ports discovered.")
+                                continue
+                            net_res = await self.network_assessor.audit_targets(
+                                ctx,
+                                req.project_id,
+                                [target_ip],
+                                ports=open_ports or None,
+                                service_map=port_services_by_host.get(target_ip) or None,
+                                risk_level=req.risk_level,
+                            )
+                            for hr in net_res:
+                                network_checks_by_host[target_ip] = list(hr.get("checks_run") or [])
+                                for f in hr["findings"]:
+                                    net_findings_total += 1
+                                    self.findings.upsert_finding(
+                                        project_id=req.project_id,
+                                        asset=hr["target"],
+                                        ip_address=hr["target"],
+                                        port=f.get("port"),
+                                        service=f.get("service", ""),
+                                        title=f["title"],
+                                        description=f["description"],
+                                        severity=f["severity"],
+                                        confidence=f["confidence"],
+                                        cwe=f.get("cwe", ""),
+                                        evidence=f["evidence"],
+                                        affected_endpoint=f"{hr['target']}:{f.get('port', '')}",
+                                        detection_tool="flawhawk_network_assessor",
+                                        assessment_method=f.get("method", "Non-destructive Protocol Audit"),
+                                        recommended_fix=f["recommended_fix"],
+                                        finding_category="redteam",
+                                        assessment_run_id=run_id,
+                                    )
+                                    await self._evaluate_text_banners_and_intel(
+                                        project_id=req.project_id, run_id=run_id, asset=hr["target"],
+                                        raw_text=f"{f.get('title', '')} {f.get('evidence', '')}",
+                                        detection_tool="flawhawk_network_assessor",
+                                        affected_endpoint=f"{hr['target']}:{f.get('port', '')}",
+                                        category="redteam", ip_address=hr["target"],
+                                        port=f.get("port"), service=f.get("service", ""),
+                                        is_web=False, enable_intel=True,
+                                    )
+                        _record_phase(
+                            "phase5",
+                            "Per-Port Network Service Assessment",
+                            "completed",
+                            f"Tested discovered open ports individually; recorded {net_findings_total} non-destructive network finding(s).",
+                            findings=net_findings_total,
+                        )
+                    else:
+                        reason = "No verified in-scope IPs available." if req.run_network_audit else "Network audit disabled by user."
+                        _record_phase("phase4", "Port Discovery & Service Enumeration", "skipped", reason)
+                        _record_phase("phase5", "Per-Port Network Service Assessment", "skipped", reason)
+
+                    # Phase 6: All-Port Web App Discovery (deduplicated by scheme/host/port)
+                    seen_web_keys = set()
+                    if req.run_web_discovery or req.run_web_assessment:
+                        ctx.update(phase="phase6_web_app_discovery", tool="flawhawk_web_assessor")
+                        for target_ip in target_ips:
+                            open_ports = open_ports_by_host.get(target_ip) or []
+                            for port_num in open_ports:
+                                await ctx.checkpoint()
+                                known_svc = (port_services_by_host.get(target_ip) or {}).get(port_num, "")
+                                probe = await self.web_assessor.probe_port_for_web(
+                                    target_ip, port_num, known_service=known_svc, proxy_url=eff_proxy
+                                )
+                                self.db.upsert_discovered_port(
+                                    project_id=req.project_id,
+                                    assessment_run_id=run_id,
+                                    ip_address=target_ip,
+                                    port=port_num,
+                                    protocol="tcp",
+                                    state="open",
+                                    nmap_service=known_svc,
+                                    web_status=probe.get("web_status", "pending"),
+                                    web_scheme=probe.get("scheme", ""),
+                                    web_url=probe.get("url", ""),
+                                    web_server=probe.get("server", ""),
+                                    web_title=probe.get("title", ""),
+                                    web_confidence=probe.get("confidence", "low"),
+                                    error_detail=probe.get("error", ""),
+                                )
+                                if probe.get("is_web") and probe.get("url"):
+                                    pu = urlparse(probe["url"])
+                                    dedup_key = (pu.scheme.lower(), (pu.hostname or target_ip).lower(), pu.port or port_num)
+                                    if dedup_key not in seen_web_keys:
+                                        seen_web_keys.add(dedup_key)
+                                        web_apps_discovered.append({
+                                            "url": probe["url"],
+                                            "ip_address": target_ip,
+                                            "port": port_num,
+                                            "domain": "",
+                                            "title": probe.get("title", ""),
+                                            "server": probe.get("server", ""),
+                                        })
+
+                        # Also check verified domains on standard ports only if not already discovered
+                        if not open_ports_by_host or any(d for d in discovered_verified_domains):
+                            for vdom in discovered_verified_domains[:5]:
+                                if ("https", vdom, 443) not in seen_web_keys and ("http", vdom, 80) not in seen_web_keys:
+                                    probe_d = await self.web_assessor.probe_port_for_web(vdom, 443, known_service="https", proxy_url=eff_proxy)
+                                    if not probe_d.get("is_web"):
+                                        probe_d = await self.web_assessor.probe_port_for_web(vdom, 80, known_service="http", proxy_url=eff_proxy)
+                                    if probe_d.get("is_web") and probe_d.get("url"):
+                                        pu = urlparse(probe_d["url"])
+                                        dk = (pu.scheme.lower(), (pu.hostname or vdom).lower(), pu.port or (443 if pu.scheme == "https" else 80))
+                                        if dk not in seen_web_keys:
+                                            seen_web_keys.add(dk)
+                                            web_apps_discovered.append({
+                                                "url": probe_d["url"],
+                                                "ip_address": "",
+                                                "port": dk[2],
+                                                "domain": vdom,
+                                                "title": probe_d.get("title", ""),
+                                                "server": probe_d.get("server", ""),
+                                            })
+                        _record_phase(
+                            "phase6",
+                            "All-Port Web App Discovery",
+                            "completed",
+                            f"Identified {len(web_apps_discovered)} unique live web application(s) across discovered open ports and verified domains.",
+                            web_apps=len(web_apps_discovered),
+                        )
+                    else:
+                        _record_phase("phase6", "All-Port Web App Discovery", "skipped", "Web discovery disabled by user.")
+
+                    # Phase 7: Non-Destructive Web & Vulnerability Assessment (NO exploitation / NO payloads)
+                    if req.run_web_assessment and web_apps_discovered:
+                        ctx.update(phase="phase7_non_destructive_web_assessment")
+                        for app_entry in web_apps_discovered[:8]:
+                            await ctx.checkpoint()
+                            url = app_entry["url"]
+                            parent_id = ip_asset_ids.get(app_entry["ip_address"])
+                            await self._run_web_sequence(
+                                ctx,
+                                req.project_id,
+                                run_id,
+                                url,
+                                ip_address=app_entry["ip_address"],
+                                port=app_entry["port"],
+                                domain=app_entry["domain"] or urlparse(url).hostname or "",
+                                run_dir=req.run_dir_discovery,
+                                run_nuclei=req.run_nuclei,
+                                run_katana=req.run_katana,
+                                run_wapiti=req.run_wapiti,
+                                custom_wordlist=req.custom_wordlist,
+                                proxy_url=eff_proxy,
+                                parent_asset_id=parent_id,
+                                risk_level=req.risk_level,
+                                custom_tool_args=req.custom_tool_args,
+                            )
+                            web_apps_assessed.append(url)
+                        _record_phase(
+                            "phase7",
+                            "Non-Destructive Web & Vulnerability Assessment",
+                            "completed",
+                            f"Completed safe headers/TLS/Nuclei/web posture assessment on {len(web_apps_assessed)} web app(s) (automated exploitation disabled by policy).",
+                            assessed=len(web_apps_assessed),
+                        )
+                        stages_completed.append("6_security_assessment")
+                    else:
+                        reason = "No live web applications discovered." if req.run_web_assessment else "Web assessment disabled by user."
+                        _record_phase("phase7", "Non-Destructive Web & Vulnerability Assessment", "skipped", reason)
+
+                # Phase 8: Consolidation, Evidence & Report Readiness
                 stages_completed.extend(["7_findings_consolidation", "8_evidence_collection", "9_report_ready"])
+                _record_phase(
+                    "phase8",
+                    "Consolidation & Report Readiness",
+                    "completed",
+                    "Findings correlated, deduplicated, and ready for review & reporting.",
+                )
                 self._finish_run(req.project_id, run_id, "completed")
                 return {
                     "company": company_label,
                     "stages_completed": stages_completed,
+                    "phases": phase_summaries,
                     "domains_analyzed": summary_domains,
+                    "open_ports_by_host": open_ports_by_host,
+                    "network_checks_by_host": network_checks_by_host,
+                    "web_apps_discovered": web_apps_discovered,
+                    "web_apps_assessed": web_apps_assessed,
+                    "skipped_reasons": skipped_reasons,
+                    "exploitation_policy": "Automated exploitation, weaponized payloads, and credential brute-forcing are excluded by FlawHawk safety policy. Findings are evidence-bound for authorized verification.",
                     "breach_metadata_policy": "No leaked password databases downloaded or validated; passive domain exposure notices only.",
                     "review_queue_note": "Unverified assets remain staged for approval before active scanning.",
                 }
@@ -2531,8 +2928,8 @@ class ScanOrchestrator:
             project_id=req.project_id,
             mode="redteam",
             target=req.company_name or req.primary_domain,
-            tool="endpointgalaxy + dns + cloud + assessors",
-            operation="Red Team 9-Stage Attack Surface Reconnaissance",
+            tool="endpointgalaxy + nmap + network_assessor + web_assessor",
+            operation="Red Team Phased Attack Surface Assessment",
             runner=_runner,
             scan_config=req.model_dump(),
             risk_level=req.risk_level,

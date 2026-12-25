@@ -21,9 +21,16 @@ export function RedTeamPage({
   const [rtPrimary, setRtPrimary] = useState('')
   const [rtCompany, setRtCompany] = useState('')
   const [rtExtra, setRtExtra] = useState('')
+  const [rtIpRanges, setRtIpRanges] = useState('')
   const [rtActiveApprove, setRtActiveApprove] = useState(false)
+  const [rtNmapProfile, setRtNmapProfile] = useState<'default_ports' | 'all_ports'>('default_ports')
+  const [rtServiceEnum, setRtServiceEnum] = useState(true)
   const [rtNetAudit, setRtNetAudit] = useState(false)
+  const [rtWebDiscovery, setRtWebDiscovery] = useState(true)
   const [rtWebAudit, setRtWebAudit] = useState(false)
+  const [rtDirDiscovery, setRtDirDiscovery] = useState(false)
+  const [rtNuclei, setRtNuclei] = useState(true)
+  const [rtKatana, setRtKatana] = useState(false)
 
   const [subDomain, setSubDomain] = useState('')
   const [subActiveWl, setSubActiveWl] = useState(false)
@@ -139,26 +146,98 @@ export function RedTeamPage({
             )}
           </div>
           <p className="text-zinc-400">
-            Scope Confirmation → Passive Discovery &amp; EndpointGalaxy → Active Approval Gate → Asset Correlation → Service Discovery → Audits → Consolidated Findings.
+            Organized phase-by-phase pipeline on verified in-scope targets. Unnecessary probes are skipped automatically when ports/web apps are absent.
           </p>
+          <div className="flex flex-wrap gap-1.5 text-[10px]">
+            {[
+              { id: '1. Scope', on: true },
+              { id: '2. Passive Recon', on: true },
+              { id: '3. Approval Gate', on: rtActiveApprove },
+              { id: '4. Port Discovery', on: rtActiveApprove && rtNetAudit },
+              { id: '5. Per-Port Audit', on: rtActiveApprove && rtNetAudit },
+              { id: '6. Web Discovery', on: rtActiveApprove && (rtWebDiscovery || rtWebAudit) },
+              { id: '7. Safe Web/Vuln Checks', on: rtActiveApprove && rtWebAudit },
+              { id: '8. Report', on: true },
+            ].map((ph) => (
+              <span
+                key={ph.id}
+                className={`px-2 py-0.5 rounded border ${
+                  ph.on
+                    ? 'bg-violet-950/50 border-violet-700/70 text-violet-200'
+                    : 'bg-[#050505] border-zinc-800 text-zinc-500'
+                }`}
+              >
+                {ph.id}
+              </span>
+            ))}
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             <input value={rtPrimary} onChange={(e) => setRtPrimary(e.target.value)} placeholder="Primary company domain (e.g. lab.local)" className="p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100" />
             <input value={rtCompany} onChange={(e) => setRtCompany(e.target.value)} placeholder="Organization name" className="p-2 rounded bg-[#050505] border border-zinc-800 text-zinc-100" />
           </div>
           <input value={rtExtra} onChange={(e) => setRtExtra(e.target.value)} placeholder="Additional authorized domains (comma-separated)" className="w-full p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100" />
-          <div className="space-y-1.5">
-            <label className="flex items-center gap-2 text-amber-300">
-              <input type="checkbox" checked={rtActiveApprove} onChange={(e) => setRtActiveApprove(e.target.checked)} className="accent-violet-500" />
-              Stage 3 Approval: Enable active follow-up scans strictly for explicitly verified in-scope targets
+          <input value={rtIpRanges} onChange={(e) => setRtIpRanges(e.target.value)} placeholder="Optional authorized IPs/CIDRs (comma-separated, e.g. 127.0.0.1)" className="w-full p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100" />
+          <div className="space-y-2 p-3 rounded bg-[#050505] border border-zinc-800/80">
+            <label className="flex items-center gap-2 text-amber-300 font-medium">
+              <input
+                type="checkbox"
+                checked={rtActiveApprove}
+                onChange={(e) => {
+                  const checked = e.target.checked
+                  setRtActiveApprove(checked)
+                  if (checked && !rtNetAudit && !rtWebAudit) {
+                    setRtNetAudit(true)
+                    setRtWebDiscovery(true)
+                    setRtWebAudit(true)
+                  }
+                }}
+                className="accent-violet-500"
+              />
+              Phase 3 Approval: Chain active assessment strictly on verified in-scope targets
             </label>
-            <label className="flex items-center gap-2 text-zinc-300">
-              <input type="checkbox" checked={rtNetAudit} onChange={(e) => setRtNetAudit(e.target.checked)} className="accent-cyan-500" />
-              Include non-destructive network service checks on in-scope IPs
-            </label>
-            <label className="flex items-center gap-2 text-zinc-300">
-              <input type="checkbox" checked={rtWebAudit} onChange={(e) => setRtWebAudit(e.target.checked)} className="accent-cyan-500" />
-              Include Web &amp; PathPlunderer audit on in-scope domains
-            </label>
+            {rtActiveApprove && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 pl-5">
+                <label className="flex items-center gap-2 text-zinc-200">
+                  <input type="checkbox" checked={rtNetAudit} onChange={(e) => setRtNetAudit(e.target.checked)} className="accent-cyan-500" />
+                  Phase 4–5: Port Discovery &amp; Per-Port Audit
+                </label>
+                <label className="flex items-center gap-2 text-zinc-200">
+                  <input type="checkbox" checked={rtServiceEnum} onChange={(e) => setRtServiceEnum(e.target.checked)} className="accent-cyan-500" />
+                  Run Nmap Service/Version + CVE Intel
+                </label>
+                <label className="flex items-center gap-2 text-zinc-200">
+                  <input type="checkbox" checked={rtWebDiscovery} onChange={(e) => setRtWebDiscovery(e.target.checked)} className="accent-cyan-500" />
+                  Phase 6: Probe Open Ports for Web Apps
+                </label>
+                <label className="flex items-center gap-2 text-zinc-200">
+                  <input type="checkbox" checked={rtWebAudit} onChange={(e) => setRtWebAudit(e.target.checked)} className="accent-cyan-500" />
+                  Phase 7: Non-Destructive Web/Vuln Checks
+                </label>
+                {rtNetAudit && (
+                  <div className="md:col-span-2 flex items-center gap-2">
+                    <span className="text-zinc-400">Nmap Port Scope:</span>
+                    <select
+                      value={rtNmapProfile}
+                      onChange={(e) => setRtNmapProfile(e.target.value as 'default_ports' | 'all_ports')}
+                      className="p-1.5 rounded bg-[#101010] border border-zinc-800 text-zinc-100"
+                    >
+                      <option value="default_ports">Default Common Ports (fast)</option>
+                      <option value="all_ports">All 65,535 TCP Ports</option>
+                    </select>
+                  </div>
+                )}
+                {rtWebAudit && (
+                  <div className="md:col-span-2 flex flex-wrap gap-3 text-zinc-300">
+                    <label className="flex items-center gap-1.5"><input type="checkbox" checked={rtNuclei} onChange={(e) => setRtNuclei(e.target.checked)} className="accent-violet-500" /> Safe Nuclei</label>
+                    <label className="flex items-center gap-1.5"><input type="checkbox" checked={rtDirDiscovery} onChange={(e) => setRtDirDiscovery(e.target.checked)} className="accent-violet-500" /> Dir Discovery</label>
+                    <label className="flex items-center gap-1.5"><input type="checkbox" checked={rtKatana} onChange={(e) => setRtKatana(e.target.checked)} className="accent-violet-500" /> Katana Crawl</label>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="text-[10px] text-zinc-500 pt-1">
+              Policy: Automated exploitation, weaponized payloads, and credential attacks are disabled. Phase 7 performs strictly non-destructive verification and evidence capture.
+            </div>
           </div>
           <ToolPresetOverrideBox
             tools={[
@@ -185,9 +264,16 @@ export function RedTeamPage({
                   primary_domain: rtPrimary,
                   company_name: rtCompany,
                   additional_domains: rtExtra.split(',').map((s) => s.trim()).filter(Boolean),
+                  company_ip_ranges: rtIpRanges.split(',').map((s) => s.trim()).filter(Boolean),
                   approve_active_recon: rtActiveApprove,
+                  nmap_profile: rtNmapProfile,
+                  run_service_enum: rtServiceEnum,
                   run_network_audit: rtNetAudit,
+                  run_web_discovery: rtWebDiscovery,
                   run_web_assessment: rtWebAudit,
+                  run_dir_discovery: rtDirDiscovery,
+                  run_nuclei: rtNuclei,
+                  run_katana: rtKatana,
                   risk_level: riskLevel,
                   approve_high_risk_intrusive: approveHighRisk,
                   custom_tool_args: customToolArgs,

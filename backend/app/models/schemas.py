@@ -363,8 +363,17 @@ class RedTeamReconRequest(BaseModel):
     use_endpoint_galaxy: bool = True
     use_breach_metadata_check: bool = False
     approve_active_recon: bool = False
+    nmap_profile: Literal["default_ports", "all_ports"] = "default_ports"
+    rate_pps: float = Field(default=10.0, ge=0.5, le=100.0)
+    run_service_enum: bool = True
     run_network_audit: bool = False
+    run_web_discovery: bool = True
     run_web_assessment: bool = False
+    run_dir_discovery: bool = False
+    run_nuclei: bool = True
+    run_katana: bool = False
+    run_wapiti: bool = False
+    custom_wordlist: Optional[str] = None
     risk_level: RiskLevel = "medium"
     approve_high_risk_intrusive: bool = False
     custom_tool_args: Dict[str, str] = Field(default_factory=dict)
