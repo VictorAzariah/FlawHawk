@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { CheckCircle2, Container, DownloadCloud, Eye, EyeOff, HelpCircle, KeyRound, RefreshCw, RotateCcw, Search, Shield, Terminal, XCircle } from 'lucide-react'
+import { ArrowUpCircle, CheckCircle2, Container, Download, DownloadCloud, Eye, EyeOff, HelpCircle, KeyRound, RefreshCw, RotateCcw, Search, Shield, Terminal, XCircle } from 'lucide-react'
 import { api } from '../api/client'
 import type { BurpConfig, DockerStatus, ToolsSummary } from '../types'
 
@@ -23,7 +23,9 @@ export function ToolManagerPage({
   const [searchQuery, setSearchQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const [updating, setUpdating] = useState(false)
+  const [busyTool, setBusyTool] = useState<{ name: string; action: 'install' | 'update' } | null>(null)
   const [updateMsg, setUpdateMsg] = useState('')
+  const [updateTone, setUpdateTone] = useState<'ok' | 'warn' | 'err'>('ok')
   const [wpStatus, setWpStatus] = useState<{ configured: boolean; key_preview: string; valid?: boolean; error?: string } | null>(null)
   const [wpInput, setWpInput] = useState('')
   const [wpShow, setWpShow] = useState(false)
@@ -88,9 +90,11 @@ export function ToolManagerPage({
               setUpdateMsg('')
               try {
                 const res = await api.updateTools(undefined, Boolean(dockerStatus?.docker_available))
+                setUpdateTone('ok')
                 setUpdateMsg(`Completed in ${res.mode} mode. Log: ${res.log_file}`)
                 await load(true)
               } catch (e) {
+                setUpdateTone('err')
                 setUpdateMsg(`Update error: ${(e as Error).message}`)
               } finally {
                 setUpdating(false)
@@ -105,7 +109,17 @@ export function ToolManagerPage({
       </div>
 
       {updateMsg && (
-        <div className="p-3 rounded border border-emerald-800 bg-emerald-950/30 text-emerald-300 text-xs">{updateMsg}</div>
+        <div
+          className={`p-3 rounded border text-xs ${
+            updateTone === 'err'
+              ? 'border-red-800 bg-red-950/30 text-red-300'
+              : updateTone === 'warn'
+                ? 'border-amber-800 bg-amber-950/30 text-amber-200'
+                : 'border-emerald-800 bg-emerald-950/30 text-emerald-300'
+          }`}
+        >
+          {updateMsg}
+        </div>
       )}
 
       {summary && (
@@ -321,6 +335,66 @@ export function ToolManagerPage({
                       </td>
                       <td className="p-3">
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {!t.installed && (
+                            <button
+                              type="button"
+                              disabled={busyTool !== null}
+                              onClick={async () => {
+                                setBusyTool({ name: t.name, action: 'install' })
+                                setUpdateMsg('')
+                                try {
+                                  const r = await api.installTool(t.name)
+                                  setUpdateTone(r.status === 'failed' ? 'err' : r.status === 'manual_required' ? 'warn' : 'ok')
+                                  setUpdateMsg(r.detail)
+                                  await load(true)
+                                } catch (e) {
+                                  setUpdateTone('err')
+                                  setUpdateMsg(`Install failed for ${t.display_name}: ${(e as Error).message}`)
+                                } finally {
+                                  setBusyTool(null)
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-semibold text-black"
+                              title={`Install ${t.display_name}`}
+                            >
+                              {busyTool?.name === t.name && busyTool.action === 'install' ? (
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Download className="w-3 h-3" />
+                              )}
+                              {busyTool?.name === t.name && busyTool.action === 'install' ? 'Installing...' : 'Install'}
+                            </button>
+                          )}
+                          {t.installed && t.update_available && t.install_method !== 'bundled_module' && (
+                            <button
+                              type="button"
+                              disabled={busyTool !== null}
+                              onClick={async () => {
+                                setBusyTool({ name: t.name, action: 'update' })
+                                setUpdateMsg('')
+                                try {
+                                  const r = await api.updateTool(t.name)
+                                  setUpdateTone(r.status === 'failed' ? 'err' : r.status === 'manual_required' || r.status === 'up_to_date' ? 'warn' : 'ok')
+                                  setUpdateMsg(r.detail)
+                                  await load(true)
+                                } catch (e) {
+                                  setUpdateTone('err')
+                                  setUpdateMsg(`Update failed for ${t.display_name}: ${(e as Error).message}`)
+                                } finally {
+                                  setBusyTool(null)
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[11px] font-semibold text-black"
+                              title={`Update ${t.display_name} (pinned: ${t.pinned_verified_version || t.latest_known_version})`}
+                            >
+                              {busyTool?.name === t.name && busyTool.action === 'update' ? (
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <ArrowUpCircle className="w-3 h-3" />
+                              )}
+                              {busyTool?.name === t.name && busyTool.action === 'update' ? 'Updating...' : 'Update'}
+                            </button>
+                          )}
                           <button
                             onClick={() => onOpenHelp?.(t.name)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#101010] hover:bg-zinc-900 border border-zinc-700 text-cyan-300"

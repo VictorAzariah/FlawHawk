@@ -193,6 +193,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ tools, docker }),
     }),
+  installTool: (toolName: string) =>
+    request<{ tool: string; action: string; mode: string; status: string; version?: string | null; container?: string; detail: string; log_file?: string }>(
+      `/api/tools/${encodeURIComponent(toolName)}/install`,
+      { method: 'POST' },
+    ),
+  updateTool: (toolName: string) =>
+    request<{ tool: string; action: string; mode: string; status: string; version?: string | null; container?: string; detail: string; log_file?: string }>(
+      `/api/tools/${encodeURIComponent(toolName)}/update`,
+      { method: 'POST' },
+    ),
   getToolPresets: () => request<{ presets: Record<string, ToolPresetItem[]> }>('/api/tools/presets'),
   previewCommand: (body: { tool: string; project_id?: string; target: string; preset?: string; custom_args?: string; options?: Record<string, unknown> }) =>
     request<{ tool: string; argv: string[]; command_preview: string; safety_enforced: boolean }>('/api/tools/preview-command', {

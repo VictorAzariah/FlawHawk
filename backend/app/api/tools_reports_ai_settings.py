@@ -53,6 +53,28 @@ async def api_update_tools(
     return await c.tool_manager.update_tools(tools=tools, docker=docker, custom_paths=custom_paths)
 
 
+@tools_router.post("/{tool_name}/install")
+async def api_install_single_tool(tool_name: str, request: Request) -> Dict[str, Any]:
+    from app.adapters.tool_registry import TOOL_BY_NAME
+    if tool_name not in TOOL_BY_NAME:
+        raise HTTPException(status_code=404, detail=f"Unknown tool: {tool_name}")
+    c = request.app.state.container
+    settings = c.db.get_setting("global_settings", {}) or {}
+    custom_paths = dict(settings.get("tool_paths") or {})
+    return await c.tool_manager.manage_single_tool(tool_name, action="install", custom_paths=custom_paths)
+
+
+@tools_router.post("/{tool_name}/update")
+async def api_update_single_tool(tool_name: str, request: Request) -> Dict[str, Any]:
+    from app.adapters.tool_registry import TOOL_BY_NAME
+    if tool_name not in TOOL_BY_NAME:
+        raise HTTPException(status_code=404, detail=f"Unknown tool: {tool_name}")
+    c = request.app.state.container
+    settings = c.db.get_setting("global_settings", {}) or {}
+    custom_paths = dict(settings.get("tool_paths") or {})
+    return await c.tool_manager.manage_single_tool(tool_name, action="update", custom_paths=custom_paths)
+
+
 @tools_router.get("/presets")
 async def api_get_tool_presets() -> Dict[str, Any]:
     return {"presets": get_tool_presets_catalog()}

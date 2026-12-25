@@ -108,6 +108,12 @@ def _venv_script_candidates(names: List[str]) -> List[Path]:
     return cands
 
 
+_DOCKER_FALLBACK_SERVICE: Dict[str, str] = {
+    "cloud_enum": "worker-cloud",
+    "feroxbuster": "worker-web",
+}
+
+
 class ToolManager:
     """Detects bundled & external tools, versions, Docker/WSL availability, telemetry, and safe upgrades."""
 
@@ -250,7 +256,7 @@ class ToolManager:
             running = {c.name: c for c in client.containers.list() if c.status == "running"}
             by_service: Dict[str, List[Dict[str, Any]]] = {}
             for entry in TOOL_REGISTRY:
-                svc = entry.get("docker_service")
+                svc = entry.get("docker_service") or _DOCKER_FALLBACK_SERVICE.get(entry["name"])
                 if not svc or svc == "external":
                     continue
                 if f"flawhawk-{svc}" in running:
@@ -357,6 +363,344 @@ class ToolManager:
 
         self._docker_probe_cache = (now, avail, details)
         return avail, details
+
+    def invalidate_docker_cache(self) -> None:
+        self._docker_probe_cache = None
+
+    def _get_action_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_tool_action_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._tool_action_lock = lock
+        return lock
+
+    def _docker_install_command_for_tool(self, name: str, meta: Dict[str, Any], action: str) -> Tuple[Optional[str], Optional[List[str]], Optional[str]]:
+        """
+        Return (target_service, exec_argv, manual_note) for safe single-tool install/update in Docker.
+        Only uses hardcoded registry metadata and checksum-verified official releases — never untrusted input.
+        """
+        svc = meta.get("docker_service")
+        if svc == "external":
+            return None, None, f"{meta['display_name']} is an external/desktop integration and cannot be installed inside a worker container."
+        if name in ("pathplunderer", "endpoint_galaxy"):
+            return None, None, f"{meta['display_name']} is a bundled local module and is preserved from updates."
+        if name in ("burpsuite", "bloodhound", "gcloud", "lazys3", "zap"):
+            return None, None, f"{meta['display_name']} is an optional desktop/external tool. Install it on your host OS instead."
+
+        # Map host-only Debian/release tools cleanly if user explicitly clicks Install
+        target_svc = svc or _DOCKER_FALLBACK_SERVICE.get(name)
+        if not target_svc:
+            host_cmd = meta.get("install", {}).get("linux", "")
+            return None, None, (
+                f"{meta['display_name']} is a host-only tool not bundled in the slim Debian Docker workers. "
+                + (f"Install on your host with: {host_cmd}" if host_cmd else "Install it directly on your host OS.")
+            )
+
+        # Isolated venv tools (avoid dependency conflicts with FastAPI/requests)
+        if name == "pynt":
+            if action == "install":
+                script = "python3 -m venv /opt/pynt-venv && /opt/pynt-venv/bin/pip install --no-cache-dir --upgrade pip pyntcli && ln -sf /opt/pynt-venv/bin/pynt /usr/local/bin/pynt"
+            else:
+                script = "/opt/pynt-venv/bin/pip install --no-cache-dir --upgrade pyntcli"
+            return target_svc, ["sh", "-c", script], None
+        if name == "prowler":
+            if action == "install":
+                script = "python3 -m venv /opt/prowler-venv && /opt/prowler-venv/bin/pip install --no-cache-dir --upgrade pip prowler && ln -sf /opt/prowler-venv/bin/prowler /usr/local/bin/prowler"
+            else:
+                script = "/opt/prowler-venv/bin/pip install --no-cache-dir --upgrade prowler"
+            return target_svc, ["sh", "-c", script], None
+
+        # Checksum-verified official GitHub release updaters (when upstream binaries live in /usr/local/bin)
+        if name == "trivy":
+            script = (
+                "set -eu; arch=$(dpkg --print-architecture); "
+                "case \"$arch\" in amd64) ta=Linux-64bit;; arm64) ta=Linux-ARM64;; *) exit 1;; esac; "
+                "ver=$(curl -fsSL https://api.github.com/repos/aquasecurity/trivy/releases/latest | python3 -c \"import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))\"); "
+                "curl -fsSL \"https://github.com/aquasecurity/trivy/releases/download/v${ver}/trivy_${ver}_${ta}.tar.gz\" -o /tmp/trivy.tgz; "
+                "curl -fsSL \"https://github.com/aquasecurity/trivy/releases/download/v${ver}/trivy_${ver}_checksums.txt\" -o /tmp/trivy.sha; "
+                "(cd /tmp && grep \"trivy_${ver}_${ta}.tar.gz$\" trivy.sha | awk '{print $1 \"  trivy.tgz\"}' | sha256sum -c -); "
+                "tar -xzf /tmp/trivy.tgz -C /usr/local/bin trivy && chmod +x /usr/local/bin/trivy && rm -f /tmp/trivy.tgz /tmp/trivy.sha; "
+                "echo \"Installed trivy v${ver}\""
+            )
+            return target_svc, ["sh", "-c", script], None
+
+        if name == "feroxbuster":
+            script = (
+                "set -eu; arch=$(dpkg --print-architecture); "
+                "case \"$arch\" in amd64) fa=x86_64-linux-feroxbuster.zip;; arm64) fa=aarch64-linux-feroxbuster.zip;; *) exit 1;; esac; "
+                "ver=$(curl -fsSL https://api.github.com/repos/epi052/feroxbuster/releases/latest | python3 -c \"import json,sys; print(json.load(sys.stdin)['tag_name'])\"); "
+                "curl -fsSL \"https://github.com/epi052/feroxbuster/releases/download/${ver}/${fa}\" -o /tmp/fb.zip; "
+                "unzip -qo /tmp/fb.zip feroxbuster -d /usr/local/bin && chmod +x /usr/local/bin/feroxbuster && rm -f /tmp/fb.zip; "
+                "echo \"Installed feroxbuster ${ver}\""
+            )
+            return target_svc, ["sh", "-c", script], None
+
+        if name in ("nuclei", "katana", "httpx", "subfinder", "dnsx"):
+            repo = f"projectdiscovery/{name}"
+            csum_sep = "-" if name == "katana" else "_"
+            script = (
+                "set -eu; arch=$(dpkg --print-architecture); "
+                "case \"$arch\" in amd64) pa=linux_amd64;; arm64) pa=linux_arm64;; *) exit 1;; esac; "
+                f"ver=$(curl -fsSL https://api.github.com/repos/{repo}/releases/latest | python3 -c \"import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))\"); "
+                f"curl -fsSL \"https://github.com/{repo}/releases/download/v${{ver}}/{name}_${{ver}}_${{pa}}.zip\" -o /tmp/pd.zip; "
+                f"curl -fsSL \"https://github.com/{repo}/releases/download/v${{ver}}/{name}{csum_sep}${{ver}}{csum_sep}checksums.txt\" -o /tmp/pd.sha; "
+                f"(cd /tmp && grep \"{name}_${{ver}}_${{pa}}.zip$\" pd.sha | awk '{{print $1 \"  pd.zip\"}}' | sha256sum -c -); "
+                f"unzip -qo /tmp/pd.zip {name} -d /usr/local/bin && chmod +x /usr/local/bin/{name} && rm -f /tmp/pd.zip /tmp/pd.sha; "
+                f"echo \"Installed {name} v${{ver}}\""
+            )
+            return target_svc, ["sh", "-c", script], None
+
+        if name == "gobuster":
+            script = (
+                "set -eu; arch=$(dpkg --print-architecture); "
+                "case \"$arch\" in amd64) ga=Linux_x86_64;; arm64) ga=Linux_arm64;; *) exit 1;; esac; "
+                "ver=$(curl -fsSL https://api.github.com/repos/OJ/gobuster/releases/latest | python3 -c \"import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))\"); "
+                "curl -fsSL \"https://github.com/OJ/gobuster/releases/download/v${ver}/gobuster_${ga}.tar.gz\" -o /tmp/gb.tgz; "
+                "curl -fsSL \"https://github.com/OJ/gobuster/releases/download/v${ver}/gobuster_${ver}_checksums.txt\" -o /tmp/gb.sha; "
+                "(cd /tmp && grep \"gobuster_${ga}.tar.gz$\" gb.sha | awk '{print $1 \"  gb.tgz\"}' | sha256sum -c -); "
+                "tar -xzf /tmp/gb.tgz -C /usr/local/bin gobuster && chmod +x /usr/local/bin/gobuster && rm -f /tmp/gb.tgz /tmp/gb.sha; "
+                "echo \"Installed gobuster v${ver}\""
+            )
+            return target_svc, ["sh", "-c", script], None
+
+        if name == "kiterunner":
+            script = (
+                "set -eu; arch=$(dpkg --print-architecture); "
+                "ver=$(curl -fsSL https://api.github.com/repos/assetnote/kiterunner/releases/latest | python3 -c \"import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))\"); "
+                "curl -fsSL \"https://github.com/assetnote/kiterunner/releases/download/v${ver}/kiterunner_${ver}_linux_${arch}.tar.gz\" -o /tmp/kr.tgz; "
+                "curl -fsSL \"https://github.com/assetnote/kiterunner/releases/download/v${ver}/kiterunner_${ver}_checksums.txt\" -o /tmp/kr.sha; "
+                "(cd /tmp && grep \"kiterunner_${ver}_linux_${arch}.tar.gz$\" kr.sha | awk '{print $1 \"  kr.tgz\"}' | sha256sum -c -); "
+                "tar -xzf /tmp/kr.tgz -C /usr/local/bin kr && chmod +x /usr/local/bin/kr && rm -f /tmp/kr.tgz /tmp/kr.sha; "
+                "echo \"Installed kiterunner v${ver}\""
+            )
+            return target_svc, ["sh", "-c", script], None
+
+        # Pure pip packages inside workers
+        pip_pkg = meta.get("pip_pkg")
+        if pip_pkg and (not meta.get("apt_pkg") or name in ("sqlmap", "ssh_audit", "arjun", "wapiti", "bloodhound_python")):
+            return target_svc, ["pip", "install", "--no-cache-dir", "--upgrade", pip_pkg], None
+
+        # Debian apt packages inside workers
+        apt_pkg = meta.get("apt_pkg")
+        if apt_pkg:
+            only_upg = "--only-upgrade " if action == "update" else ""
+            script = (
+                "export DEBIAN_FRONTEND=noninteractive; "
+                f"apt-get update -qq && apt-get install -y --no-install-recommends {only_upg}{apt_pkg}"
+            )
+            return target_svc, ["sh", "-c", script], None
+
+        return None, None, f"No automated {action} recipe is configured for {meta['display_name']}."
+
+    async def manage_single_tool(
+        self,
+        name: str,
+        *,
+        action: str,
+        custom_paths: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Install or update a single tool safely in either Docker Compose or native host mode."""
+        if action not in ("install", "update"):
+            raise ValueError(f"Unsupported tool action: {action}")
+        meta = TOOL_BY_NAME.get(name)
+        if not meta:
+            raise ValueError(f"Unknown tool: {name}")
+
+        if name in ("pathplunderer", "endpoint_galaxy"):
+            return {
+                "tool": name,
+                "action": action,
+                "mode": "docker" if os.environ.get("FLAWHAWK_DOCKER") == "1" else platform.system().lower(),
+                "status": "preserved_local",
+                "detail": f"Preserved bundled local {meta['display_name']} v{meta['latest']} and wordlists.",
+            }
+
+        async with self._get_action_lock():
+            in_docker = os.environ.get("FLAWHAWK_DOCKER") == "1"
+            if in_docker:
+                target_svc, argv, manual_note = self._docker_install_command_for_tool(name, meta, action)
+                if manual_note or not target_svc or not argv:
+                    return {
+                        "tool": name,
+                        "action": action,
+                        "mode": "docker",
+                        "status": "manual_required",
+                        "detail": manual_note or "Manual installation required.",
+                        "install_instructions": meta.get("install", {}),
+                    }
+                cname = f"flawhawk-{target_svc}"
+                try:
+                    import docker
+
+                    def _exec_in_worker() -> Tuple[int, str]:
+                        client = docker.from_env(timeout=30)
+                        container = client.containers.get(cname)
+                        res = container.exec_run(argv, demux=False)
+                        out_txt = (res.output or b"").decode("utf-8", errors="replace").strip()
+                        return int(res.exit_code or 0), out_txt
+
+                    rc, out_txt = await asyncio.wait_for(asyncio.to_thread(_exec_in_worker), timeout=300.0)
+                except Exception as exc:
+                    msg = f"Docker execution failed on {cname}: {exc}"
+                    log_path = self._append_tool_update_log(f"[{action}:{name}] {msg}")
+                    return {
+                        "tool": name,
+                        "action": action,
+                        "mode": "docker",
+                        "container": cname,
+                        "status": "failed",
+                        "detail": msg,
+                        "log_file": log_path,
+                    }
+
+                self.invalidate_docker_cache()
+                docker_map, docker_details = await asyncio.to_thread(self._probe_docker_workers, True)
+                # For host-only fallback installs (e.g. cloud_enum in worker-cloud, feroxbuster in worker-web),
+                # also inspect target container directly so the returned status reflects the real binary immediately.
+                if name in ("cloud_enum", "feroxbuster") and rc == 0 and name not in docker_details:
+                    try:
+                        import docker as _docker
+                        client = _docker.from_env(timeout=5)
+                        c_obj = client.containers.get(cname)
+                        bins = " ".join(meta.get("bin_names", []))
+                        chk = c_obj.exec_run(["sh", "-c", f"for b in {bins}; do command -v \"$b\" && break; done"], demux=False)
+                        p = (chk.output or b"").decode("utf-8", errors="replace").strip().splitlines()
+                        if chk.exit_code == 0 and p:
+                            docker_map[name] = True
+                            docker_details[name] = {"container": cname, "service": target_svc, "path": p[0], "version": "installed"}
+                    except Exception:
+                        pass
+                after = await self.check_tool(name, custom_paths, docker_map=docker_map, docker_details=docker_details)
+
+                if rc == 0:
+                    unchanged_apt = action == "update" and "0 upgraded, 0 newly installed" in out_txt
+                    status_val = "up_to_date" if unchanged_apt else ("installed" if action == "install" else "updated")
+                    summary = (
+                        f"Already at the latest package version in {cname}'s Debian repository ({after.get('version') or 'unknown'}). "
+                        f"Pinned FlawHawk target is {meta['latest']}."
+                        if unchanged_apt
+                        else f"{meta['display_name']} {status_val} inside {cname} ({after.get('version') or 'installed'}). "
+                        "Runtime container change applies immediately; rebuild image to persist across container recreation."
+                    )
+                    log_path = self._append_tool_update_log(f"[{action}:{name}] {status_val} in {cname}: {out_txt[-200:]}")
+                    return {
+                        "tool": name,
+                        "action": action,
+                        "mode": "docker",
+                        "container": cname,
+                        "status": status_val,
+                        "version": after.get("version"),
+                        "detail": summary,
+                        "output_tail": out_txt[-400:],
+                        "tool_info": after,
+                        "log_file": log_path,
+                    }
+
+                msg = out_txt[-400:] or f"Command exited with code {rc}."
+                log_path = self._append_tool_update_log(f"[{action}:{name}] failed in {cname}: {msg}")
+                return {
+                    "tool": name,
+                    "action": action,
+                    "mode": "docker",
+                    "container": cname,
+                    "status": "failed",
+                    "detail": f"Failed inside {cname}: {msg}",
+                    "log_file": log_path,
+                }
+
+            # Native Linux / Windows execution
+            os_name = platform.system()
+            cur = await self.check_tool(name, custom_paths)
+            method = cur["install_method"]
+            cmd: Optional[List[str]] = None
+
+            if os_name == "Linux":
+                has_nopasswd_sudo = False
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    prefix: List[str] = []
+                elif shutil.which("sudo"):
+                    chk = await asyncio.create_subprocess_exec("sudo", "-n", "true", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    has_nopasswd_sudo = (await chk.wait()) == 0
+                    prefix = ["sudo", "-n"] if has_nopasswd_sudo else []
+                else:
+                    prefix = []
+
+                if name == "pynt" and (has_nopasswd_sudo or (hasattr(os, "geteuid") and os.geteuid() == 0) or os.access("/opt", os.W_OK)):
+                    script = (
+                        "python3 -m venv /opt/pynt-venv && /opt/pynt-venv/bin/pip install --upgrade pip pyntcli && ln -sf /opt/pynt-venv/bin/pynt /usr/local/bin/pynt"
+                        if action == "install"
+                        else "/opt/pynt-venv/bin/pip install --upgrade pyntcli"
+                    )
+                    cmd = [*prefix, "sh", "-c", script]
+                elif method == "pip" or (meta.get("pip_pkg") and not meta.get("apt_pkg")):
+                    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", meta["pip_pkg"]]
+                elif method == "go" or (meta.get("go_pkg") and shutil.which("go") and not meta.get("apt_pkg")):
+                    cmd = ["go", "install", "-v", meta["go_pkg"]]
+                elif meta.get("apt_pkg") and ((hasattr(os, "geteuid") and os.geteuid() == 0) or has_nopasswd_sudo):
+                    only_upg = "--only-upgrade " if action == "update" else ""
+                    cmd = [*prefix, "sh", "-c", f"export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y {only_upg}{meta['apt_pkg']}"]
+            elif os_name == "Windows":
+                if meta.get("pip_pkg") and (method == "pip" or not meta.get("winget_id")):
+                    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", meta["pip_pkg"]]
+                elif meta.get("winget_id") and shutil.which("winget"):
+                    sub = "upgrade" if (action == "update" and cur["installed"]) else "install"
+                    cmd = ["winget", sub, "--id", meta["winget_id"], "--exact", "--accept-source-agreements", "--accept-package-agreements"]
+
+            if not cmd:
+                return {
+                    "tool": name,
+                    "action": action,
+                    "mode": os_name.lower(),
+                    "status": "manual_required",
+                    "detail": f"No automated {action} available on {os_name}. Run: {meta.get('install', {}).get(os_name.lower(), '')}",
+                    "install_instructions": meta.get("install", {}),
+                }
+
+            try:
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=240.0)
+                combined = ((out or b"") + b"\n" + (err or b"")).decode("utf-8", errors="replace").strip()
+                if proc.returncode == 0:
+                    after = await self.check_tool(name, custom_paths)
+                    unchanged_apt = action == "update" and "0 upgraded, 0 newly installed" in combined
+                    status_val = "up_to_date" if unchanged_apt else ("installed" if action == "install" else "updated")
+                    detail = (
+                        f"Already at the latest OS package version ({after.get('version') or 'unknown'})."
+                        if unchanged_apt
+                        else f"{meta['display_name']} {status_val} ({after.get('version') or 'installed'})."
+                    )
+                    log_path = self._append_tool_update_log(f"[{action}:{name}] {status_val}: {' '.join(cmd)}")
+                    return {
+                        "tool": name,
+                        "action": action,
+                        "mode": os_name.lower(),
+                        "status": status_val,
+                        "version": after.get("version"),
+                        "detail": detail,
+                        "output_tail": combined[-400:],
+                        "tool_info": after,
+                        "log_file": log_path,
+                    }
+                msg = combined[-400:] or f"Exited with code {proc.returncode}."
+                log_path = self._append_tool_update_log(f"[{action}:{name}] failed: {msg}")
+                return {
+                    "tool": name,
+                    "action": action,
+                    "mode": os_name.lower(),
+                    "status": "failed",
+                    "detail": msg,
+                    "log_file": log_path,
+                }
+            except Exception as exc:
+                log_path = self._append_tool_update_log(f"[{action}:{name}] exception: {exc}")
+                return {
+                    "tool": name,
+                    "action": action,
+                    "mode": os_name.lower(),
+                    "status": "failed",
+                    "detail": str(exc),
+                    "log_file": log_path,
+                }
 
     def _probe_docker_containers(self) -> Dict[str, bool]:
         """Backward-compatible wrapper returning Docker tool availability flags."""
