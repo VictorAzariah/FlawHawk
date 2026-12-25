@@ -187,7 +187,7 @@ def test_tool_help_catalog_cache_refresh_subcommands_and_toggle(test_app):
     cat = client.get("/api/tools/help")
     assert cat.status_code == 200
     items = cat.json()["tools"]
-    assert len(items) == len(TOOL_REGISTRY) == 45
+    assert len(items) == len(TOOL_REGISTRY) == 46
     names = {i["name"] for i in items}
     assert {"nmap", "nuclei", "katana", "wapiti", "offat", "httpx", "whatweb", "nikto", "testssl", "sslscan", "ssh_audit", "burpsuite", "schemathesis", "pynt", "gcloud"} <= names
 

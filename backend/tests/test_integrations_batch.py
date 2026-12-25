@@ -262,3 +262,77 @@ def test_passive_url_intel_domain_guard_archive_filters_and_liveness():
     }
     assert live_client.head.call_count == 2
     assert live_client.get.call_count == 1
+
+
+def test_exploitdb_csv_startup_refresh_atomic_and_fallback(tmp_path: Path):
+    from app.services.version_intel import VersionIntelService
+
+    svc = VersionIntelService(db=MagicMock())
+    svc._edb_csv_path = tmp_path / "intel_cache" / "files_exploits.csv"
+    valid_csv = (
+        "id,file,description,date_published,author,type,platform,port,date_added,date_updated,verified,codes,tags,aliases,screenshot_url,application_url,source_url\n"
+        '55555,exploits/linux/remote/55555.py,"DemoApp 1.2 - Startup Fresh Row",2026-12-25,QA,remote,linux,,2026-12-25,2026-12-25,1,CVE-2026-9999,,,,,\n'
+    )
+
+    def _mock_http(status_code: int, text: str):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.text = text
+        inst = AsyncMock()
+        inst.get = AsyncMock(return_value=resp)
+        inst.__aenter__ = AsyncMock(return_value=inst)
+        inst.__aexit__ = AsyncMock(return_value=False)
+        return inst
+
+    with patch("app.services.version_intel.httpx.AsyncClient", return_value=_mock_http(200, valid_csv)):
+        res = asyncio.run(svc.refresh_exploitdb_csv(force=True))
+    assert res["status"] == "updated"
+    assert res["rows"] == 1
+    assert "Startup Fresh Row" in svc._edb_csv_path.read_text(encoding="utf-8")
+
+    # Bad HTML response or HTTP 500 must NOT overwrite existing CSV
+    with patch("app.services.version_intel.httpx.AsyncClient", return_value=_mock_http(200, "<html>error</html>\n")):
+        res_html = asyncio.run(svc.refresh_exploitdb_csv(force=True))
+    assert res_html["status"] == "failed_using_fallback"
+    assert "Startup Fresh Row" in svc._edb_csv_path.read_text(encoding="utf-8")
+
+    with patch("app.services.version_intel.httpx.AsyncClient", return_value=_mock_http(500, "server error")):
+        res_500 = asyncio.run(svc.refresh_exploitdb_csv(force=True))
+    assert res_500["status"] == "failed_using_fallback"
+    assert "Startup Fresh Row" in svc._edb_csv_path.read_text(encoding="utf-8")
+
+    # searchsploit_meta.py prefers FLAWHAWK_DATA_DIR/intel_cache/files_exploits.csv
+    p_json = subprocess.run(
+        [sys.executable, str(SEARCHSPLOIT_SCRIPT), "-j", "DemoApp 1.2"],
+        env={"FLAWHAWK_DATA_DIR": str(tmp_path)},
+        capture_output=True, text=True, check=False,
+    )
+    assert p_json.returncode == 0, p_json.stderr
+    assert json.loads(p_json.stdout)["RESULTS_EXPLOIT"][0]["EDB-ID"] == "55555"
+
+
+def test_surface_ip_inventory_registered_in_tools_manager(api_client):
+    from app.adapters.tool_manager import ToolManager
+    from app.adapters.tool_registry import TOOL_BY_NAME
+
+    assert "surface_ip_inventory" in TOOL_BY_NAME
+    meta = TOOL_BY_NAME["surface_ip_inventory"]
+    assert meta["docker_service"] == "backend"
+
+    tm = ToolManager()
+    svc, argv, note = tm._docker_install_command_for_tool("surface_ip_inventory", meta, "update")
+    assert svc == "backend"
+    assert argv is not None and "surface-ip-inventory.git" in " ".join(argv)
+    assert note is None
+
+    # Startup lifespan triggers Exploit-DB CSV refresh
+    client, test_app = api_client
+    mock_refresh = AsyncMock(return_value={"status": "updated"})
+    with (
+        patch.dict("os.environ", {"FLAWHAWK_AUTO_UPDATE_EXPLOITDB": "1"}),
+        patch.object(test_app.state.container.orchestrator.version_intel, "refresh_exploitdb_csv", mock_refresh),
+    ):
+        from app.main import create_app
+        with TestClient(create_app(container=test_app.state.container)) as fresh_client:
+            assert fresh_client.get("/api/health").status_code == 200
+    mock_refresh.assert_awaited_once_with(force=True)

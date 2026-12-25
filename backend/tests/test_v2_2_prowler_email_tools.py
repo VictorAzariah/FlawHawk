@@ -120,8 +120,10 @@ class _MiniSMTPHandler(socketserver.StreamRequestHandler):
 def test_prowler_registry_presets_command_builder_and_parsers(api_client):
     client, _app = api_client
     assert APP_VERSION == "2.2.0"
-    assert len(TOOL_REGISTRY) == 45
+    assert len(TOOL_REGISTRY) == 46
     assert "prowler" in TOOL_BY_NAME
+    assert "surface_ip_inventory" in TOOL_BY_NAME
+    assert TOOL_BY_NAME["surface_ip_inventory"]["docker_service"] == "backend"
     assert TOOL_BY_NAME["prowler"]["docker_service"] == "worker-cloud"
     for tn in ("whatweb", "testssl", "sqlmap"):
         assert TOOL_BY_NAME[tn]["docker_service"] == "worker-web"

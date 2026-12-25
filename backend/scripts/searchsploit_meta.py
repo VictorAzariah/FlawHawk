@@ -15,15 +15,23 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
-CSV_CANDIDATES = (
-    Path(os.environ.get("EXPLOITDB_CSV_PATH", "")),
-    Path("/opt/flawhawk-intel/files_exploits.csv"),
-    Path("/data/intel_cache/files_exploits.csv"),
-)
+def _csv_candidates() -> tuple[Path, ...]:
+    cands: list[Path] = []
+    explicit = os.environ.get("EXPLOITDB_CSV_PATH", "").strip()
+    if explicit:
+        cands.append(Path(explicit))
+    data_dir = os.environ.get("FLAWHAWK_DATA_DIR", "").strip()
+    if data_dir:
+        cands.append(Path(data_dir) / "intel_cache" / "files_exploits.csv")
+    cands.extend([
+        Path("/data/intel_cache/files_exploits.csv"),
+        Path("/opt/flawhawk-intel/files_exploits.csv"),
+    ])
+    return tuple(cands)
 
 
 def _find_csv() -> Path | None:
-    for cand in CSV_CANDIDATES:
+    for cand in _csv_candidates():
         try:
             if str(cand) and cand.is_file():
                 return cand

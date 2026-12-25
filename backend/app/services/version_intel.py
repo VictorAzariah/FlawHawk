@@ -17,9 +17,12 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -34,7 +37,27 @@ _FEED_CACHE_TTL_SEC = 86400  # 24 hours
 _INTEL_CACHE_DIR = DATA_DIR / "intel_cache"
 
 _EXPLOITDB_CSV_URL = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
+_BAKED_EXPLOITDB_CSV = Path("/opt/flawhawk-intel/files_exploits.csv")
 _CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+_logger = logging.getLogger("flawhawk.version_intel")
+
+
+def _write_file_atomic(target: Path, content: str) -> None:
+    """Write text atomically via a same-directory temp file + os.replace to prevent partial reads."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 _NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 _FIRST_EPSS_URL = "https://api.first.org/data/v1/epss"
 
@@ -392,6 +415,7 @@ class VersionIntelService:
         self._kev_mem: Optional[Dict[str, Dict[str, Any]]] = None
         self._edb_csv_path = _INTEL_CACHE_DIR / "files_exploits.csv"
         self._kev_json_path = _INTEL_CACHE_DIR / "cisa_kev.json"
+        self._last_edb_refresh: Dict[str, Any] = {}
 
     async def _load_cisa_kev_map(self, *, allow_network: bool = True) -> Dict[str, Dict[str, Any]]:
         if self._kev_mem is not None:
@@ -430,22 +454,60 @@ class VersionIntelService:
         self._kev_mem = kev_map
         return kev_map
 
+    async def refresh_exploitdb_csv(self, *, force: bool = True, timeout_sec: float = 30.0) -> Dict[str, Any]:
+        """Download the latest Exploit-DB metadata-only `files_exploits.csv` atomically into intel cache."""
+        if not force and _is_fresh(self._edb_csv_path):
+            status = {
+                "status": "fresh",
+                "path": str(self._edb_csv_path),
+                "bytes": self._edb_csv_path.stat().st_size,
+                "updated_at": utcnow_iso(),
+            }
+            self._last_edb_refresh = status
+            return status
+        try:
+            async with httpx.AsyncClient(timeout=timeout_sec, follow_redirects=True) as client:
+                resp = await client.get(_EXPLOITDB_CSV_URL)
+            lines = resp.text.splitlines()
+            if resp.status_code != 200 or len(lines) < 2 or "description" not in lines[0].lower():
+                raise ValueError(f"Unexpected Exploit-DB CSV response (HTTP {resp.status_code}, lines={len(lines)})")
+            _write_file_atomic(self._edb_csv_path, resp.text)
+            status = {
+                "status": "updated",
+                "path": str(self._edb_csv_path),
+                "bytes": self._edb_csv_path.stat().st_size,
+                "rows": len(lines) - 1,
+                "updated_at": utcnow_iso(),
+            }
+            self._last_edb_refresh = status
+            _logger.info("Updated Exploit-DB metadata CSV at %s (%s rows).", self._edb_csv_path, status["rows"])
+            return status
+        except Exception as exc:
+            fallback = str(self._edb_csv_path) if self._edb_csv_path.is_file() else (
+                str(_BAKED_EXPLOITDB_CSV) if _BAKED_EXPLOITDB_CSV.is_file() else ""
+            )
+            status = {
+                "status": "failed_using_fallback" if fallback else "failed",
+                "path": fallback,
+                "error": str(exc),
+                "updated_at": utcnow_iso(),
+            }
+            self._last_edb_refresh = status
+            _logger.warning("Failed to refresh Exploit-DB CSV (%s); fallback=%s", exc, fallback or "none")
+            return status
+
     async def _load_exploitdb_csv(self, *, allow_network: bool = True) -> str:
         """Load cached official Exploit-DB metadata CSV (`id,file,description,date_published,...,codes`)."""
         if _is_fresh(self._edb_csv_path):
             return self._edb_csv_path.read_text(encoding="utf-8", errors="ignore")
         if allow_network:
-            try:
-                async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-                    resp = await client.get(_EXPLOITDB_CSV_URL)
-                    if resp.status_code == 200 and "description" in resp.text[:200].lower():
-                        _INTEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                        self._edb_csv_path.write_text(resp.text, encoding="utf-8")
-                        return resp.text
-            except Exception:
-                pass
+            ref = await self.refresh_exploitdb_csv(force=True, timeout_sec=12.0)
+            if ref.get("status") == "updated" and self._edb_csv_path.is_file():
+                return self._edb_csv_path.read_text(encoding="utf-8", errors="ignore")
         if self._edb_csv_path.is_file():
             return self._edb_csv_path.read_text(encoding="utf-8", errors="ignore")
+        if _BAKED_EXPLOITDB_CSV.is_file():
+            return _BAKED_EXPLOITDB_CSV.read_text(encoding="utf-8", errors="ignore")
         return ""
 
     async def _fetch_epss_scores(self, cve_ids: List[str], *, allow_network: bool = True) -> Dict[str, Tuple[float, float]]:

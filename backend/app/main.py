@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import os
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -23,8 +26,17 @@ def create_app(container: Optional[AppContainer] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.container = app_container
-        yield
-        await app_container.task_engine.emergency_stop()
+        edb_task: Optional[asyncio.Task] = None
+        if os.environ.get("FLAWHAWK_AUTO_UPDATE_EXPLOITDB", "1") != "0":
+            edb_task = asyncio.create_task(app_container.orchestrator.version_intel.refresh_exploitdb_csv(force=True))
+        try:
+            yield
+        finally:
+            if edb_task is not None and not edb_task.done():
+                edb_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await edb_task
+            await app_container.task_engine.emergency_stop()
 
     app = FastAPI(
         title=APP_NAME,

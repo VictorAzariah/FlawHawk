@@ -31,6 +31,7 @@ from app.adapters.nmap_adapter import find_nmap, has_raw_socket_privileges
 from app.adapters.nuclei_adapter import find_nuclei
 from app.adapters.path_discovery import find_feroxbuster, find_gobuster, find_pathplunderer
 from app.adapters.sqli_adapter import find_ghauri, find_sqlmap
+from app.adapters.surface_ip_adapter import find_surface_ip_inventory
 from app.adapters.tool_registry import TOOL_BY_NAME, TOOL_REGISTRY
 from app.adapters.trivy_adapter import find_trivy
 from app.adapters.prowler_adapter import find_prowler
@@ -137,6 +138,8 @@ class ToolManager:
             return find_trivy(custom)
         if name == "prowler":
             return find_prowler(custom)
+        if name == "surface_ip_inventory":
+            return find_surface_ip_inventory(custom)
         if name == "httpx":
             return find_httpx_bin(custom)
         if name == "zap":
@@ -410,6 +413,16 @@ class ToolManager:
                 script = "python3 -m venv /opt/prowler-venv && /opt/prowler-venv/bin/pip install --no-cache-dir --upgrade pip prowler && ln -sf /opt/prowler-venv/bin/prowler /usr/local/bin/prowler"
             else:
                 script = "/opt/prowler-venv/bin/pip install --no-cache-dir --upgrade prowler"
+            return target_svc, ["sh", "-c", script], None
+        if name == "surface_ip_inventory":
+            if action == "install":
+                script = (
+                    "python3 -m venv /opt/surface-ip-venv && "
+                    "/opt/surface-ip-venv/bin/pip install --no-cache-dir --upgrade pip git+https://github.com/VictorAzariah/surface-ip-inventory.git && "
+                    "ln -sf /opt/surface-ip-venv/bin/surface-ip-inventory /usr/local/bin/surface-ip-inventory"
+                )
+            else:
+                script = "/opt/surface-ip-venv/bin/pip install --no-cache-dir --upgrade git+https://github.com/VictorAzariah/surface-ip-inventory.git"
             return target_svc, ["sh", "-c", script], None
         if name == "netexec":
             script = (
