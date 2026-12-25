@@ -58,7 +58,13 @@ export function ToolHelpViewer({
                       : 'bg-amber-950/60 border-amber-700/60 text-amber-300'
                 }`}
               >
-                {data.installed ? 'Installed Locally' : data.kali_wsl_available ? 'Available in Kali WSL' : 'Missing'}
+                {data.installed
+                  ? data.executable_path?.startsWith('docker:')
+                    ? 'Running in Docker Worker'
+                    : 'Installed Locally'
+                  : data.kali_wsl_available
+                    ? 'Available in Kali WSL'
+                    : 'Missing'}
               </span>
             )}
           </div>

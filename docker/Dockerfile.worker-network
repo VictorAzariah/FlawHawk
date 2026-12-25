@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt && \
-    pip install --no-cache-dir ssh-audit
+    pip install --no-cache-dir ssh-audit bloodhound
 
 COPY backend /app/backend
 COPY flawhawk /app/flawhawk

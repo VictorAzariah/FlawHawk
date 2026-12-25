@@ -301,7 +301,7 @@ export function ToolManagerPage({
                       </td>
                       <td className="p-3 text-[11px]">
                         <div className={t.docker_available ? 'text-emerald-400' : 'text-zinc-400'}>
-                          Docker: {t.docker_available ? 'Running' : (t.docker_image_service || 'Host only')}
+                          Docker: {t.docker_available ? 'Running' : t.docker_image_service === 'external' ? 'External' : t.docker_image_service ? `${t.docker_image_service} (not found)` : 'Host only'}
                         </div>
                         <div className={t.kali_wsl_available ? 'text-cyan-400' : 'text-zinc-500'}>
                           Kali WSL: {t.kali_wsl_available === true ? 'Installed' : t.kali_wsl_available === false ? 'Not installed' : '-'}

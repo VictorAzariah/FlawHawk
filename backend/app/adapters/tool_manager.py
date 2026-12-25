@@ -9,19 +9,21 @@ Cross-platform Tool Manager for FlawHawk:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.adapters.api_tools import find_pynt, find_schemathesis
-from app.adapters.base import ToolInfo, probe_version
+from app.adapters.base import ToolInfo, extract_clean_version, probe_version
 from app.adapters.bloodhound_adapter import find_bloodhound_gui, find_bloodhound_python
 from app.adapters.endpoint_galaxy import find_endpoint_galaxy
 from app.adapters.kiterunner_adapter import find_kiterunner
@@ -231,25 +233,134 @@ class ToolManager:
             pass
         return result
 
-    def _probe_docker_containers(self) -> Dict[str, bool]:
-        """Inspect running FlawHawk Docker worker containers when Docker Engine is reachable."""
-        avail: Dict[str, bool] = {}
+    def _probe_docker_workers(self, force_refresh: bool = False) -> Tuple[Dict[str, bool], Dict[str, Dict[str, Any]]]:
+        """Inspect running FlawHawk Docker containers to resolve real binary paths & versions."""
+        now = time.monotonic()
+        cached = getattr(self, "_docker_probe_cache", None)
+        if not force_refresh and cached is not None and (now - cached[0]) < 15.0:
+            return cached[1], cached[2]
+
+        avail: Dict[str, bool] = {entry["name"]: False for entry in TOOL_REGISTRY}
+        details: Dict[str, Dict[str, Any]] = {}
         try:
             import docker
 
             client = docker.from_env(timeout=2)
             client.ping()
-            running_names = {c.name for c in client.containers.list() if c.status == "running"}
+            running = {c.name: c for c in client.containers.list() if c.status == "running"}
+            by_service: Dict[str, List[Dict[str, Any]]] = {}
             for entry in TOOL_REGISTRY:
                 svc = entry.get("docker_service")
-                if not svc:
-                    avail[entry["name"]] = False
+                if not svc or svc == "external":
                     continue
+                if f"flawhawk-{svc}" in running:
+                    by_service.setdefault(svc, []).append(
+                        {
+                            "name": entry["name"],
+                            "bins": list(entry.get("bin_names", [])),
+                            "vcmd": list(entry.get("version_command") or []) if entry.get("version_command") is not None else ["--version"],
+                        }
+                    )
+
+            probe_script = (
+                "import concurrent.futures, json, os, shutil, subprocess, sys\n"
+                "spec = json.loads(sys.argv[1])\n"
+                "def resolve_one(item):\n"
+                "    name, bins, vcmd = item['name'], item['bins'], item['vcmd']\n"
+                "    if name == 'pathplunderer':\n"
+                "        try:\n"
+                "            import pathplunderer\n"
+                "            from pathplunderer.version import VERSION\n"
+                "            return name, {'path': pathplunderer.__file__, 'raw_version': str(VERSION)}\n"
+                "        except Exception:\n"
+                "            return name, None\n"
+                "    if name == 'endpoint_galaxy':\n"
+                "        try:\n"
+                "            import endpointgalaxy\n"
+                "            from endpointgalaxy.__version__ import __version__\n"
+                "            return name, {'path': endpointgalaxy.__file__, 'raw_version': str(__version__)}\n"
+                "        except Exception:\n"
+                "            return name, None\n"
+                "    exe = None\n"
+                "    for b in bins:\n"
+                "        cand = shutil.which(b)\n"
+                "        if not cand:\n"
+                "            for d in ('/usr/local/bin', '/usr/bin', '/usr/sbin'):\n"
+                "                p = os.path.join(d, b)\n"
+                "                if os.path.isfile(p) and os.access(p, os.X_OK):\n"
+                "                    cand = p; break\n"
+                "        if not cand:\n"
+                "            continue\n"
+                "        if name == 'httpx' and b != 'httpx-toolkit':\n"
+                "            try:\n"
+                "                if os.path.getsize(cand) < 100000:\n"
+                "                    continue\n"
+                "            except OSError:\n"
+                "                continue\n"
+                "        exe = cand; break\n"
+                "    if not exe:\n"
+                "        return name, None\n"
+                "    raw = ''\n"
+                "    if name == 'rpcinfo':\n"
+                "        raw = 'rpcbind (system)'\n"
+                "    elif name in ('cloud_enum', 'bloodhound_python'):\n"
+                "        raw = 'installed'\n"
+                "    elif name in ('offat', 'ssh_audit', 'arjun', 'ghauri', 'schemathesis', 'wapiti'):\n"
+                "        import importlib.metadata\n"
+                "        dist = {'ssh_audit': 'ssh-audit', 'wapiti': 'wapiti3'}.get(name, name)\n"
+                "        try:\n"
+                "            raw = importlib.metadata.version(dist)\n"
+                "        except Exception:\n"
+                "            raw = ''\n"
+                "    if not raw and vcmd:\n"
+                "        try:\n"
+                "            pr = subprocess.run([exe] + vcmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)\n"
+                "            raw = ((pr.stdout or '') + '\\n' + (pr.stderr or '')).strip()\n"
+                "        except Exception:\n"
+                "            raw = ''\n"
+                "    elif not raw and name == 'ssh_audit':\n"
+                "        try:\n"
+                "            pr = subprocess.run([exe, '-h'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)\n"
+                "            raw = ((pr.stdout or '') + '\\n' + (pr.stderr or '')).strip()\n"
+                "        except Exception:\n"
+                "            raw = ''\n"
+                "    return name, {'path': exe, 'raw_version': raw[:2000]}\n"
+                "out = {}\n"
+                "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:\n"
+                "    for k, v in ex.map(resolve_one, spec):\n"
+                "        if v is not None:\n"
+                "            out[k] = v\n"
+                "print(json.dumps(out))\n"
+            )
+
+            for svc, spec in by_service.items():
                 cname = f"flawhawk-{svc}"
-                avail[entry["name"]] = cname in running_names
+                container = running[cname]
+                try:
+                    ex_res = container.exec_run(["python3", "-c", probe_script, json.dumps(spec)], demux=False)
+                    if ex_res.exit_code == 0 and ex_res.output:
+                        found = json.loads(ex_res.output.decode("utf-8", errors="replace").strip().splitlines()[-1])
+                        for tname, info in found.items():
+                            avail[tname] = True
+                            raw_v = (info.get("raw_version") or "").strip()
+                            ver = raw_v if raw_v in ("rpcbind (system)", "installed") else (extract_clean_version(raw_v) or "installed")
+                            details[tname] = {
+                                "container": cname,
+                                "service": svc,
+                                "path": info.get("path") or "",
+                                "version": ver,
+                            }
+                except Exception:
+                    continue
         except Exception:
-            for entry in TOOL_REGISTRY:
-                avail[entry["name"]] = False
+            pass
+
+        self._docker_probe_cache = (now, avail, details)
+        return avail, details
+
+    def _probe_docker_containers(self) -> Dict[str, bool]:
+        """Backward-compatible wrapper returning Docker tool availability flags."""
+        avail, _details = self._probe_docker_workers(force_refresh=True)
         return avail
 
     def _dependency_status(self, meta: Dict[str, Any]) -> str:
@@ -271,6 +382,7 @@ class ToolManager:
         *,
         wsl_map: Optional[Dict[str, Optional[str]]] = None,
         docker_map: Optional[Dict[str, bool]] = None,
+        docker_details: Optional[Dict[str, Dict[str, Any]]] = None,
         tool_states: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         custom_paths = custom_paths or {}
@@ -340,18 +452,32 @@ class ToolManager:
                     version = await probe_version(exe, vflags)
                 else:
                     version = "system"
+        docker_det = docker_details.get(name) if docker_details is not None else None
+        if not installed and docker_det:
+            installed = True
+            exe = f"docker:{docker_det['container']}:{docker_det['path']}"
+            version = docker_det.get("version") or "installed"
+            install_method = "docker_worker"
+            compat_note = f"Running inside Docker worker container {docker_det['container']}."
+            health_status = "healthy"
         else:
-            compat_note = "Not installed — built-in FlawHawk safe capabilities remain active."
+            if not installed:
+                if meta.get("docker_service") and meta.get("docker_service") != "external" and docker_details is not None:
+                    compat_note = f"Not installed inside flawhawk-{meta['docker_service']} — built-in FlawHawk safe capabilities remain active."
+                else:
+                    compat_note = "Not installed — built-in FlawHawk safe capabilities remain active."
+            install_method = _detect_install_method(name, exe)
+            health_status = "healthy" if installed else "missing"
+            if name == "nmap" and installed and not has_raw_socket_privileges():
+                health_status = "healthy_tcp_fallback"
 
-        install_method = _detect_install_method(name, exe)
         dep_status = self._dependency_status(meta)
         upd_avail = _is_update_available(version, meta["latest"]) if installed else False
-        health_status = "healthy" if installed else "missing"
-        if name == "nmap" and installed and not has_raw_socket_privileges():
-            health_status = "healthy_tcp_fallback"
 
         kali_avail: Any
-        if platform.system() == "Linux" and "microsoft" in platform.release().lower():
+        if os.environ.get("FLAWHAWK_DOCKER") == "1":
+            kali_avail = None
+        elif platform.system() == "Linux" and "microsoft" in platform.release().lower():
             kali_avail = installed
         elif wsl_map is not None:
             kali_avail = True if name in ("pathplunderer", "endpoint_galaxy") else any(wsl_map.get(b) for b in meta.get("bin_names", []))
@@ -435,7 +561,11 @@ class ToolManager:
         include_env_probes: bool = False,
     ) -> Dict[str, Any]:
         wsl_map = await asyncio.to_thread(self._probe_kali_wsl_binaries) if include_env_probes else None
-        docker_map = await asyncio.to_thread(self._probe_docker_containers) if include_env_probes else None
+        should_probe_docker = include_env_probes or os.environ.get("FLAWHAWK_DOCKER") == "1"
+        if should_probe_docker:
+            docker_map, docker_details = await asyncio.to_thread(self._probe_docker_workers, include_env_probes)
+        else:
+            docker_map, docker_details = None, None
         tool_states = self.db.get_tool_states() if self.db else {}
 
         sem = asyncio.Semaphore(4)
@@ -447,6 +577,7 @@ class ToolManager:
                     custom_paths,
                     wsl_map=wsl_map,
                     docker_map=docker_map,
+                    docker_details=docker_details,
                     tool_states=tool_states,
                 )
 

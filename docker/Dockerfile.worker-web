@@ -12,6 +12,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    git \
     unzip \
     tar \
     sqlmap \
@@ -21,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt && \
-    pip install --no-cache-dir offat wapiti3 && \
+    pip install --no-cache-dir offat wapiti3 git+https://github.com/r0oth3x49/ghauri.git && \
     python3 -m venv /opt/pynt-venv && \
     /opt/pynt-venv/bin/pip install --no-cache-dir pyntcli && \
     ln -sf /opt/pynt-venv/bin/pynt /usr/local/bin/pynt || true
@@ -66,7 +67,8 @@ RUN arch="$(dpkg --print-architecture)" \
     && (cd /tmp && grep "kiterunner_${KITERUNNER_VERSION}_linux_${kr_arch}.tar.gz$" kiterunner_checksums.txt | awk '{print $1 "  kiterunner.tar.gz"}' | sha256sum -c -) \
     && tar -xzf /tmp/kiterunner.tar.gz -C /usr/local/bin kr \
     && chmod +x /usr/local/bin/kr \
-    && rm -f /tmp/kiterunner.tar.gz /tmp/kiterunner_checksums.txt
+    && rm -f /tmp/kiterunner.tar.gz /tmp/kiterunner_checksums.txt \
+    && nuclei -update-templates || true
 
 COPY backend /app/backend
 COPY flawhawk /app/flawhawk
