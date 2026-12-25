@@ -357,6 +357,25 @@ def _build_schema_statements(is_postgres: bool) -> List[str]:
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_session ON ai_chat_messages(session_id, id)",
+        """
+        CREATE TABLE IF NOT EXISTS discovered_endpoints (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            assessment_run_id TEXT DEFAULT '',
+            url TEXT NOT NULL,
+            method TEXT NOT NULL DEFAULT 'GET',
+            source TEXT NOT NULL DEFAULT 'web_assessor',
+            status_code INTEGER,
+            parameters_json TEXT NOT NULL DEFAULT '[]',
+            suspected_categories_json TEXT NOT NULL DEFAULT '[]',
+            param_hints_json TEXT NOT NULL DEFAULT '{}',
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(project_id, url, method, source)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_discovered_endpoints_project ON discovered_endpoints(project_id, updated_at)",
     ]
 
 
@@ -1086,6 +1105,101 @@ class Database:
                 cur = conn.execute("DELETE FROM ai_chat_sessions WHERE project_id = ?", (project_id,))
             else:
                 cur = conn.execute("DELETE FROM ai_chat_sessions")
+            return int(cur.rowcount or 0)
+
+    def upsert_discovered_endpoint(
+        self,
+        *,
+        project_id: str,
+        assessment_run_id: str = "",
+        url: str,
+        method: str = "GET",
+        source: str = "web_assessor",
+        status_code: Optional[int] = None,
+        parameters: Optional[List[str]] = None,
+        suspected_categories: Optional[List[str]] = None,
+        param_hints: Optional[Dict[str, List[str]]] = None,
+        notes: str = "",
+    ) -> str:
+        eid = f"ep-{uuid.uuid4().hex[:12]}"
+        now = utcnow_iso()
+        clean_url = (url or "").strip()
+        clean_method = (method or "GET").upper().strip()
+        clean_source = (source or "web_assessor").strip()
+        params_json = json.dumps(sorted({str(p).strip() for p in (parameters or []) if str(p).strip()}))
+        cats_json = json.dumps(sorted({str(c).strip() for c in (suspected_categories or []) if str(c).strip()}))
+        hints_json = json.dumps(param_hints or {})
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO discovered_endpoints (
+                    id, project_id, assessment_run_id, url, method, source, status_code,
+                    parameters_json, suspected_categories_json, param_hints_json, notes, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, url, method, source) DO UPDATE SET
+                    assessment_run_id = COALESCE(NULLIF(excluded.assessment_run_id, ''), discovered_endpoints.assessment_run_id),
+                    status_code = COALESCE(excluded.status_code, discovered_endpoints.status_code),
+                    parameters_json = CASE WHEN excluded.parameters_json <> '[]' THEN excluded.parameters_json ELSE discovered_endpoints.parameters_json END,
+                    suspected_categories_json = CASE WHEN excluded.suspected_categories_json <> '[]' THEN excluded.suspected_categories_json ELSE discovered_endpoints.suspected_categories_json END,
+                    param_hints_json = CASE WHEN excluded.param_hints_json <> '{}' THEN excluded.param_hints_json ELSE discovered_endpoints.param_hints_json END,
+                    notes = CASE WHEN excluded.notes <> '' THEN excluded.notes ELSE discovered_endpoints.notes END,
+                    updated_at = excluded.updated_at
+                """,
+                (eid, project_id, assessment_run_id, clean_url, clean_method, clean_source, status_code, params_json, cats_json, hints_json, notes, now, now),
+            )
+            row = conn.execute(
+                "SELECT id FROM discovered_endpoints WHERE project_id = ? AND url = ? AND method = ? AND source = ?",
+                (project_id, clean_url, clean_method, clean_source),
+            ).fetchone()
+            return str(row["id"]) if row else eid
+
+    def list_discovered_endpoints(
+        self,
+        project_id: str,
+        *,
+        source: str = "",
+        category: str = "",
+        q: str = "",
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM discovered_endpoints WHERE project_id = ?"
+        params: List[Any] = [project_id]
+        if source.strip():
+            sql += " AND source = ?"
+            params.append(source.strip())
+        sql += " ORDER BY updated_at DESC, url ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 2000)))
+        with self.connection() as conn:
+            rows = rows_to_dicts(conn.execute(sql, tuple(params)).fetchall())
+        out: List[Dict[str, Any]] = []
+        cat_filter = category.strip().lower()
+        q_filter = q.strip().lower()
+        for r in rows:
+            try:
+                r["parameters"] = json.loads(r.pop("parameters_json", "[]"))
+            except Exception:
+                r["parameters"] = []
+            try:
+                r["suspected_categories"] = json.loads(r.pop("suspected_categories_json", "[]"))
+            except Exception:
+                r["suspected_categories"] = []
+            try:
+                r["param_hints"] = json.loads(r.pop("param_hints_json", "{}"))
+            except Exception:
+                r["param_hints"] = {}
+            if cat_filter and cat_filter not in [c.lower() for c in r["suspected_categories"]]:
+                continue
+            if q_filter:
+                blob = f"{r['url']} {r['source']} {' '.join(r['parameters'])} {' '.join(r['suspected_categories'])}".lower()
+                if q_filter not in blob:
+                    continue
+            out.append(r)
+        return out
+
+    def clear_discovered_endpoints(self, project_id: str) -> int:
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM discovered_endpoints WHERE project_id = ?", (project_id,))
             return int(cur.rowcount or 0)
 
 

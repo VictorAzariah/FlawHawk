@@ -145,6 +145,7 @@ class Mode3ScanRequest(BaseModel):
     run_dns_tls_audit: bool = True
     run_zap_baseline: bool = False
     run_js_analysis: bool = True
+    run_param_mining: bool = False
     run_sqli_check: bool = False
     sqli_engine: Literal["auto", "sqlmap", "ghauri"] = "auto"
     risk_level: RiskLevel = "medium"
@@ -384,6 +385,14 @@ class AuthPostureRequest(BaseModel):
     target_urls: List[str]
     check_xmlrpc_config: bool = True
     explicit_approval: bool = False
+
+
+class ParamMiningRequest(BaseModel):
+    project_id: str
+    raw_urls: str
+    use_arjun: bool = True
+    rate_limit_rps: float = Field(default=3.0, ge=0.5, le=10.0)
+    custom_tool_args: Dict[str, str] = Field(default_factory=dict)
 
 
 class FindingUpdate(BaseModel):

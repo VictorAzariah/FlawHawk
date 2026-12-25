@@ -1,8 +1,17 @@
-import { useState } from 'react'
-import { Bug, Globe, HelpCircle, Play, Search } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Bug, Globe, HelpCircle, ListTree, Play, RefreshCw, Search, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '../api/client'
 import { CommandPreviewPanel, NoProjectBanner, PreScanChecklistPanel, ProjectProfileToolbar, RiskSelectorPanel, ToolPresetOverrideBox } from '../components/AssessmentWidgets'
-import type { RiskLevel } from '../types'
+import type { DiscoveredEndpointRecord, RiskLevel } from '../types'
+
+const PARAM_CATEGORY_BADGES: Record<string, { label: string; cls: string }> = {
+  sqli: { label: 'SQLi Review', cls: 'bg-red-950/60 border-red-800/70 text-red-300' },
+  xss: { label: 'XSS Review', cls: 'bg-amber-950/60 border-amber-800/70 text-amber-300' },
+  ssrf_redirect: { label: 'SSRF/Redirect', cls: 'bg-violet-950/60 border-violet-800/70 text-violet-300' },
+  path_lfi: { label: 'Path/LFI', cls: 'bg-orange-950/60 border-orange-800/70 text-orange-300' },
+  idor_authz: { label: 'IDOR/AuthZ', cls: 'bg-cyan-950/60 border-cyan-800/70 text-cyan-300' },
+  cmd_review: { label: 'Cmd Review', cls: 'bg-rose-950/60 border-rose-800/70 text-rose-300' },
+}
 
 export function WebAssessmentPage({
   selectedProjectId,
@@ -15,7 +24,7 @@ export function WebAssessmentPage({
   onLaunched: () => void
   onOpenHelp?: (tool: string) => void
 }) {
-  const [subTab, setSubTab] = useState<'mode3' | 'offat' | 'wapiti' | 'katana'>('mode3')
+  const [subTab, setSubTab] = useState<'mode3' | 'param_mine' | 'endpoints' | 'offat' | 'wapiti' | 'katana'>('mode3')
   const [showChecklist, setShowChecklist] = useState(true)
   const [urlsInput, setUrlsInput] = useState('')
   const [urlValidation, setUrlValidation] = useState<Record<string, unknown> | null>(null)
@@ -31,11 +40,47 @@ export function WebAssessmentPage({
   const [runOffatSpec, setRunOffatSpec] = useState(true)
   const [runDnsTls, setRunDnsTls] = useState(true)
   const [runJsAnalysis, setRunJsAnalysis] = useState(true)
+  const [runParamMining, setRunParamMining] = useState(false)
   const [runSqliCheck, setRunSqliCheck] = useState(false)
   const [sqliEngine, setSqliEngine] = useState<'auto' | 'sqlmap' | 'ghauri'>('auto')
   const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
   const [approveHighRisk, setApproveHighRisk] = useState(false)
   const [customToolArgs, setCustomToolArgs] = useState<Record<string, string>>({})
+
+  // Standalone Parameter Mining
+  const [pmUrls, setPmUrls] = useState('http://127.0.0.1:8080')
+  const [pmUseArjun, setPmUseArjun] = useState(true)
+  const [pmRate, setPmRate] = useState(3)
+
+  // Discovered Endpoints & Suspected Parameters Inventory
+  const [endpoints, setEndpoints] = useState<DiscoveredEndpointRecord[]>([])
+  const [epSource, setEpSource] = useState('')
+  const [epCat, setEpCat] = useState('')
+  const [epQuery, setEpQuery] = useState('')
+  const [epLoading, setEpLoading] = useState(false)
+
+  const loadEndpoints = async () => {
+    if (!selectedProjectId) return
+    setEpLoading(true)
+    try {
+      const rows = await api.listDiscoveredEndpoints(selectedProjectId, {
+        source: epSource || undefined,
+        category: epCat || undefined,
+        q: epQuery.trim() || undefined,
+      })
+      setEndpoints(rows)
+    } catch {
+      // ignore
+    } finally {
+      setEpLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (subTab === 'endpoints') {
+      loadEndpoints()
+    }
+  }, [subTab, selectedProjectId, epSource, epCat])
 
   // OFFAT
   const [offatTarget, setOffatTarget] = useState('http://127.0.0.1:8080')
@@ -88,6 +133,8 @@ export function WebAssessmentPage({
       <div className="flex flex-wrap gap-2">
         {[
           { id: 'mode3' as const, label: 'Mode 3: Full Web Pipeline', icon: Globe },
+          { id: 'param_mine' as const, label: 'Param Mining (Arjun)', icon: SlidersHorizontal },
+          { id: 'endpoints' as const, label: 'Endpoints & Params', icon: ListTree },
           { id: 'offat' as const, label: 'OWASP OFFAT (API Security)', icon: Bug },
           { id: 'wapiti' as const, label: 'Wapiti Web Scanner', icon: Search },
           { id: 'katana' as const, label: 'Katana Web & JS Crawler', icon: Globe },
@@ -110,7 +157,7 @@ export function WebAssessmentPage({
         })}
         {onOpenHelp && (
           <div className="flex flex-wrap gap-1 ml-auto">
-            {['pathplunderer', 'nuclei', 'katana', 'wapiti', 'offat', 'httpx', 'whatweb', 'nikto'].map((tn) => (
+            {['pathplunderer', 'nuclei', 'katana', 'arjun', 'wapiti', 'offat', 'httpx', 'whatweb', 'nikto'].map((tn) => (
               <button
                 key={tn}
                 onClick={() => onOpenHelp(tn)}
@@ -163,7 +210,7 @@ export function WebAssessmentPage({
           <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runNuclei} onChange={(e) => setRunNuclei(e.target.checked)} className="accent-cyan-500" />
-              Stage 2: Nuclei safe tags
+              Stage 2: Nuclei ({riskLevel === 'low' ? 'safe tags' : 'default CVE/vuln templates, non-DoS'})
             </label>
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runKatana} onChange={(e) => setRunKatana(e.target.checked)} className="accent-cyan-500" />
@@ -183,7 +230,7 @@ export function WebAssessmentPage({
             </label>
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runNikto} onChange={(e) => setRunNikto(e.target.checked)} className="accent-cyan-500" />
-              Nikto (Tuning 12 safe check)
+              Nikto ({riskLevel === 'low' ? 'Tuning 12 safe' : 'Full non-DoS tuning'})
             </label>
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runDnsTls} onChange={(e) => setRunDnsTls(e.target.checked)} className="accent-cyan-500" />
@@ -192,6 +239,10 @@ export function WebAssessmentPage({
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runJsAnalysis} onChange={(e) => setRunJsAnalysis(e.target.checked)} className="accent-cyan-500" />
               JS/TS &amp; SourceMap Secret Analysis
+            </label>
+            <label className="flex items-center gap-2 text-cyan-200 cursor-pointer">
+              <input type="checkbox" checked={runParamMining} onChange={(e) => setRunParamMining(e.target.checked)} className="accent-cyan-500" />
+              Parameter Mining (Arjun + review hints)
             </label>
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runSqliCheck} onChange={(e) => setRunSqliCheck(e.target.checked)} className="accent-amber-500" />
@@ -226,6 +277,7 @@ export function WebAssessmentPage({
               ...(runWapiti ? ['wapiti'] : []),
               ...(runWhatweb ? ['whatweb'] : []),
               ...(runNikto ? ['nikto'] : []),
+              ...(runParamMining ? ['arjun'] : []),
               ...(runDnsTls ? ['sslscan', 'testssl'] : []),
               ...(runSqliCheck ? (sqliEngine === 'sqlmap' ? ['sqlmap'] : sqliEngine === 'ghauri' ? ['ghauri'] : ['sqlmap', 'ghauri']) : []),
             ]}
@@ -269,6 +321,7 @@ export function WebAssessmentPage({
                     run_offat_spec: runOffatSpec,
                     run_dns_tls_audit: runDnsTls,
                     run_js_analysis: runJsAnalysis,
+                    run_param_mining: runParamMining,
                     run_sqli_check: runSqliCheck,
                     sqli_engine: sqliEngine,
                     risk_level: riskLevel,
@@ -295,6 +348,181 @@ export function WebAssessmentPage({
                 Web HTML Report
               </a>
             )}
+          </div>
+        </div>
+      )}
+
+      {subTab === 'param_mine' && (
+        <div className="bg-[#0A0A0A] border border-zinc-800/90 rounded-lg p-5 space-y-4 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">HTTP Parameter Mining (Arjun + Passive URL Extraction)</h2>
+              <p className="text-zinc-400">
+                Discovers hidden query parameters and classifies suspected review candidates (SQLi, XSS, SSRF/Redirect, Path/LFI, IDOR/AuthZ, Command Exec) inside the Endpoints &amp; Params tab without sending exploit payloads.
+              </p>
+            </div>
+            {onOpenHelp && (
+              <button onClick={() => onOpenHelp('arjun')} className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#101010] border border-zinc-700 text-cyan-300">
+                <HelpCircle className="w-3.5 h-3.5" /> Arjun Help
+              </button>
+            )}
+          </div>
+          <textarea
+            rows={4}
+            value={pmUrls}
+            onChange={(e) => setPmUrls(e.target.value)}
+            placeholder={'http://127.0.0.1:8080/search\nhttp://127.0.0.1:8080/api/items?id=1'}
+            className="w-full p-3 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100 focus:border-cyan-500 outline-none"
+          />
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
+              <input type="checkbox" checked={pmUseArjun} onChange={(e) => setPmUseArjun(e.target.checked)} className="accent-cyan-500" />
+              Run active Arjun hidden-parameter discovery
+            </label>
+            <label className="flex items-center gap-2 text-zinc-400">
+              Rate (req/s):
+              <input type="number" min={0.5} max={10} step={0.5} value={pmRate} onChange={(e) => setPmRate(Number(e.target.value) || 2)} className="w-20 p-1.5 rounded bg-[#050505] border border-zinc-800 text-zinc-100" />
+            </label>
+          </div>
+          <div className="flex gap-2">
+            <button
+              disabled={!selectedProjectId}
+              onClick={async () => {
+                setErr('')
+                try {
+                  await api.launchParamMining({
+                    project_id: selectedProjectId,
+                    raw_urls: pmUrls,
+                    use_arjun: pmUseArjun,
+                    rate_limit_rps: pmRate,
+                    custom_tool_args: customToolArgs,
+                  })
+                  onLaunched()
+                } catch (e) {
+                  setErr((e as Error).message)
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 font-semibold text-black"
+            >
+              <Play className="w-3.5 h-3.5" /> Start Parameter Mining
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('endpoints')}
+              className="px-3.5 py-2 rounded bg-[#101010] border border-zinc-700 text-zinc-200"
+            >
+              View Endpoints &amp; Params →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {subTab === 'endpoints' && (
+        <div className="bg-[#0A0A0A] border border-zinc-800/90 rounded-lg p-5 space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">Discovered Endpoints &amp; Suspected Parameters ({endpoints.length})</h2>
+              <p className="text-zinc-400">
+                Aggregated from Katana crawling, directory discovery (`PathPlunderer` / `Gobuster` / `Feroxbuster`), JS analysis, HTML forms, and `Arjun` parameter mining. Suspected tags indicate manual review candidates only.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={loadEndpoints}
+                disabled={epLoading || !selectedProjectId}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-black font-semibold"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${epLoading ? 'animate-spin' : ''}`} /> Refresh
+              </button>
+              <button
+                type="button"
+                disabled={!selectedProjectId || endpoints.length === 0}
+                onClick={async () => {
+                  await api.clearDiscoveredEndpoints(selectedProjectId)
+                  setEndpoints([])
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-[#101010] border border-zinc-700 text-zinc-300 hover:text-rose-300 disabled:opacity-40"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Clear
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={epQuery}
+              onChange={(e) => setEpQuery(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') loadEndpoints() }}
+              placeholder="Search URL, parameter, or tag..."
+              className="flex-1 min-w-[200px] p-2 rounded bg-[#050505] border border-zinc-800 text-zinc-100"
+            />
+            <select value={epSource} onChange={(e) => setEpSource(e.target.value)} className="p-2 rounded bg-[#101010] border border-zinc-800 text-zinc-100">
+              <option value="">All Sources</option>
+              <option value="katana">katana</option>
+              <option value="katana_js">katana_js</option>
+              <option value="pathplunderer">pathplunderer</option>
+              <option value="gobuster">gobuster</option>
+              <option value="feroxbuster">feroxbuster</option>
+              <option value="arjun">arjun</option>
+              <option value="js_analyzer">js_analyzer</option>
+              <option value="html_form">html_form</option>
+              <option value="url_param_parser">url_param_parser</option>
+            </select>
+            <select value={epCat} onChange={(e) => setEpCat(e.target.value)} className="p-2 rounded bg-[#101010] border border-zinc-800 text-zinc-100">
+              <option value="">All Suspected Categories</option>
+              {Object.entries(PARAM_CATEGORY_BADGES).map(([k, v]) => (
+                <option key={k} value={k}>{v.label}</option>
+              ))}
+            </select>
+          </div>
+
+          <div className="overflow-auto max-h-[460px] border border-zinc-800/80 rounded">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#050505] text-zinc-400 border-b border-zinc-800 sticky top-0">
+                <tr>
+                  <th className="p-2.5">Endpoint URL</th>
+                  <th className="p-2.5">Method</th>
+                  <th className="p-2.5">Source</th>
+                  <th className="p-2.5">Status</th>
+                  <th className="p-2.5">Parameters</th>
+                  <th className="p-2.5">Suspected Review Categories</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/70">
+                {endpoints.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="p-4 text-zinc-500 text-center">
+                      No endpoints collected yet. Run Mode 3 Web Assessment, Katana Crawl, or Parameter Mining.
+                    </td>
+                  </tr>
+                )}
+                {endpoints.map((ep) => (
+                  <tr key={ep.id} className="hover:bg-[#101010]">
+                    <td className="p-2.5 font-mono text-[11px] text-zinc-100 break-all max-w-md">{ep.url}</td>
+                    <td className="p-2.5 font-mono text-[11px] text-cyan-300">{ep.method}</td>
+                    <td className="p-2.5 text-[11px] text-zinc-400">{ep.source}</td>
+                    <td className="p-2.5 font-mono text-[11px] text-zinc-300">{ep.status_code ?? '-'}</td>
+                    <td className="p-2.5 font-mono text-[11px] text-emerald-300">
+                      {ep.parameters.length > 0 ? ep.parameters.join(', ') : <span className="text-zinc-600">-</span>}
+                    </td>
+                    <td className="p-2.5">
+                      <div className="flex flex-wrap gap-1">
+                        {ep.suspected_categories.length === 0 && <span className="text-zinc-600">-</span>}
+                        {ep.suspected_categories.map((cat) => {
+                          const meta = PARAM_CATEGORY_BADGES[cat] || { label: cat, cls: 'bg-zinc-900 border-zinc-700 text-zinc-300' }
+                          return (
+                            <span key={cat} className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${meta.cls}`}>
+                              {meta.label}
+                            </span>
+                          )
+                        })}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

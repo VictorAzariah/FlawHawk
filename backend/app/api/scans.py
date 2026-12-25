@@ -27,6 +27,7 @@ from app.models.schemas import (
     Mode3ScanRequest,
     NetworkAuditRequest,
     OffatScanRequest,
+    ParamMiningRequest,
     PortListValidationRequest,
     PortWebVerifyRequest,
     RedTeamReconRequest,
@@ -460,6 +461,31 @@ async def api_cve_version_lookup(payload: Dict[str, Any], request: Request) -> D
 @router.get("/projects/{project_id}/ports")
 async def api_list_project_ports(project_id: str, request: Request, filter: str = "all") -> List[Dict[str, Any]]:
     return request.app.state.container.db.list_discovered_ports(project_id, filter_mode=filter)
+
+
+@router.get("/projects/{project_id}/endpoints")
+async def api_list_project_endpoints(
+    project_id: str,
+    request: Request,
+    source: str = "",
+    category: str = "",
+    q: str = "",
+) -> List[Dict[str, Any]]:
+    return request.app.state.container.db.list_discovered_endpoints(project_id, source=source, category=category, q=q)
+
+
+@router.delete("/projects/{project_id}/endpoints")
+async def api_clear_project_endpoints(project_id: str, request: Request) -> Dict[str, Any]:
+    count = request.app.state.container.db.clear_discovered_endpoints(project_id)
+    return {"deleted_count": count}
+
+
+@router.post("/scans/param-mine")
+async def api_launch_param_mining(payload: ParamMiningRequest, request: Request) -> Dict[str, Any]:
+    try:
+        return request.app.state.container.orchestrator.launch_param_mining(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/projects/{project_id}/ports/{port_id}/verify-web")

@@ -291,6 +291,53 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
             "findings": wf,
         }
 
+    if tool_name == "arjun":
+        from app.adapters.additional_tools import _find, run_arjun_discovery
+
+        bin_p = _find(["arjun"])
+        if not bin_p:
+            return {"installed": False, "parameters": []}
+        out = asyncio.run(
+            run_arjun_discovery(
+                None,
+                bin_p,
+                target,
+                rate_limit_rps=float(kw.get("rate_limit_rps", 3.0)),
+                timeout_sec=float(kw.get("timeout_sec", 90.0)),
+            )
+        )
+        ex = out["execution"]
+        return {
+            "installed": True,
+            "exit_code": ex.exit_code,
+            "tool_version": ex.tool_version,
+            "command_str": ex.command_str,
+            "parameters": out["parameters"],
+        }
+
+    if tool_name == "nikto":
+        from app.adapters.additional_tools import _find, run_nikto_safe
+
+        bin_p = _find(["nikto"])
+        if not bin_p:
+            return {"installed": False, "findings": []}
+        res, nf = asyncio.run(
+            run_nikto_safe(
+                None,
+                bin_p,
+                target,
+                risk_level=str(kw.get("risk_level", "medium")),
+                timeout_sec=float(kw.get("timeout_sec", 360.0)),
+            )
+        )
+        return {
+            "installed": True,
+            "exit_code": res.exit_code,
+            "tool_version": res.tool_version,
+            "command_str": res.command_str,
+            "findings": nf,
+        }
+
     if tool_name == "whatweb":
         from app.adapters.additional_tools import _find, run_whatweb_fingerprint
 

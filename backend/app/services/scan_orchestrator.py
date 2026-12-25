@@ -14,7 +14,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from app.adapters.additional_tools import _find, run_httpx_probe, run_nikto_safe, run_whatweb_fingerprint
+from app.adapters.additional_tools import _find, run_arjun_discovery, run_httpx_probe, run_nikto_safe, run_whatweb_fingerprint
 from app.adapters.base import ExecutionResult, probe_version, run_managed_subprocess
 from app.adapters.bloodhound_adapter import BloodHoundAdapter
 from app.adapters.endpoint_galaxy import EndpointGalaxyAdapter
@@ -53,10 +53,12 @@ from app.models.schemas import (
     Mode3ScanRequest,
     NetworkAuditRequest,
     OffatScanRequest,
+    ParamMiningRequest,
     RedTeamReconRequest,
     SubdomainScanRequest,
     WapitiScanRequest,
 )
+from app.services.param_classifier import classify_parameters, extract_url_params
 from app.services.api_assessor import ApiAssessor
 from app.services.auth_posture import AuthPostureService
 from app.services.cloud_assessor import CloudAssessor
@@ -674,6 +676,7 @@ class ScanOrchestrator:
         parent_asset_id: Optional[str] = None,
         risk_level: str = "medium",
         run_js_analysis: bool = True,
+        run_param_mining: bool = False,
         run_sqli_check: bool = False,
         sqli_engine: str = "auto",
         custom_tool_args: Optional[Dict[str, str]] = None,
@@ -1020,6 +1023,14 @@ class ScanOrchestrator:
             eps = dir_summary.get("endpoints") or []
             ctx.update(urls_discovered=len(eps))
             for ep in eps:
+                self._record_discovered_endpoint(
+                    project_id=project_id,
+                    run_id=run_id,
+                    url=ep.url,
+                    method="GET",
+                    source=ep.source_tool or used,
+                    status_code=ep.status_code,
+                )
                 if ep.path.lstrip("/") in (".env", ".git/HEAD", "phpinfo.php", "server-status"):
                     self.findings.upsert_finding(
                         project_id=project_id,
@@ -1090,6 +1101,20 @@ class ScanOrchestrator:
                         )
             except Exception as exc:
                 self.db.record_tool_execution("katana", status="failed", error=str(exc), duration_sec=time.monotonic() - t0)
+
+        # Record Katana crawled endpoints, JS files, and API specs with suspected parameter hints
+        for k_url in (crawl_res.get("endpoints") or [])[:250]:
+            self._record_discovered_endpoint(
+                project_id=project_id, run_id=run_id, url=str(k_url), method="GET", source=str(crawl_res.get("tool_used") or "katana")
+            )
+        for js_u in (crawl_res.get("js_files") or [])[:80]:
+            self._record_discovered_endpoint(
+                project_id=project_id, run_id=run_id, url=str(js_u), method="GET", source="katana_js"
+            )
+        for sp_u in (crawl_res.get("api_specs") or [])[:20]:
+            self._record_discovered_endpoint(
+                project_id=project_id, run_id=run_id, url=str(sp_u), method="GET", source="api_spec"
+            )
 
         # Stage 5: Optional Specialized Web Checks (Wapiti / WhatWeb / Nikto / OFFAT Spec Analysis)
         discovered_specs = list(crawl_res.get("api_specs") or [])
@@ -1199,7 +1224,7 @@ class ScanOrchestrator:
             nk_bin = _find(["nikto"], custom_paths.get("nikto"))
             if nk_bin:
                 try:
-                    nk_res, nk_findings = await run_nikto_safe(ctx, nk_bin, url)
+                    nk_res, nk_findings = await run_nikto_safe(ctx, nk_bin, url, risk_level=risk_level)
                     self.db.record_tool_execution("nikto", status="completed" if nk_res.exit_code == 0 else "failed")
                     for nkf in nk_findings:
                         self.findings.upsert_finding(
@@ -1211,6 +1236,30 @@ class ScanOrchestrator:
                             assessment_method=nk_res.command_str, recommended_fix=nkf["recommended_fix"], assessment_run_id=run_id,
                         )
                         findings_created += 1
+                except Exception:
+                    pass
+            elif REDIS_URL:
+                try:
+                    from app.core.celery_app import celery_web_exec_tool
+                    rem_nk = await asyncio.to_thread(
+                        lambda: celery_web_exec_tool.apply_async(
+                            args=("nikto", url),
+                            kwargs={"kwargs": {"risk_level": risk_level}},
+                            queue="web",
+                        ).get(timeout=390)
+                    )
+                    if rem_nk.get("installed"):
+                        self.db.record_tool_execution("nikto", status="completed" if int(rem_nk.get("exit_code", 0)) == 0 else "failed")
+                        for nkf in (rem_nk.get("findings") or []):
+                            self.findings.upsert_finding(
+                                project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
+                                service="http/https", title=nkf["title"], description=nkf["description"],
+                                severity=nkf["severity"], confidence=nkf["confidence"], cwe=nkf.get("cwe", ""),
+                                evidence=nkf["evidence"], affected_endpoint=nkf["affected_endpoint"],
+                                detection_tool="nikto", tool_version=str(rem_nk.get("tool_version", "")),
+                                assessment_method=str(rem_nk.get("command_str", "")), recommended_fix=nkf["recommended_fix"], assessment_run_id=run_id,
+                            )
+                            findings_created += 1
                 except Exception:
                     pass
 
@@ -1253,8 +1302,73 @@ class ScanOrchestrator:
                         assessment_run_id=run_id,
                     )
                     findings_created += 1
+                for jep in (js_summary.get("endpoints") or [])[:100]:
+                    ep_path = str(jep.get("path") or jep) if isinstance(jep, dict) else str(jep)
+                    ep_method = str(jep.get("method") or "GET") if isinstance(jep, dict) else "GET"
+                    if ep_path.startswith("/"):
+                        base_origin = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+                        ep_full = f"{base_origin}{ep_path}"
+                    else:
+                        ep_full = ep_path
+                    if ep_full.startswith(("http://", "https://")):
+                        self._record_discovered_endpoint(
+                            project_id=project_id, run_id=run_id, url=ep_full, method=ep_method, source="js_analyzer"
+                        )
             except Exception as exc:
                 ctx.log(f"JS/TS analysis stage warning: {exc}", level="WARN")
+
+        # Record HTML forms & discovered interesting params as endpoint entries
+        for frm in (web_res.get("forms") or [])[:30]:
+            act = str(frm.get("action") or url)
+            f_inputs = [str(x) for x in (frm.get("inputs") or []) if x]
+            if act.startswith(("http://", "https://")) and f_inputs:
+                self._record_discovered_endpoint(
+                    project_id=project_id, run_id=run_id, url=act, method=str(frm.get("method") or "POST"),
+                    source="html_form", extra_params=f_inputs,
+                )
+        if web_res.get("interesting_parameters"):
+            self._record_discovered_endpoint(
+                project_id=project_id, run_id=run_id, url=url, method="GET",
+                source="web_assessor", extra_params=list(web_res.get("interesting_parameters") or []),
+            )
+
+        # Stage 5b-ii: Optional Parameter Mining (Arjun + passive URL/form hints)
+        if run_param_mining and _is_enabled("arjun"):
+            await ctx.checkpoint()
+            ctx.update(phase="stage5_param_mining_arjun", tool="arjun")
+            arjun_bin = _find(["arjun"], custom_paths.get("arjun"))
+            pm_targets = [url] + [str(u) for u in (crawl_res.get("endpoints") or []) if str(u).startswith(("http://", "https://")) and "?" not in str(u)][:3]
+            pm_targets = list(dict.fromkeys(pm_targets))
+            ar_rate = min(self.scope_engine.get_scope(project_id).rate_limit_rps, 5.0 if prof.level != "low" else 2.0)
+            for pm_u in pm_targets:
+                if not self.scope_engine.check_target(project_id, pm_u, "web_assessment").allowed:
+                    continue
+                try:
+                    found_params: List[str] = []
+                    if arjun_bin:
+                        ar_out = await run_arjun_discovery(ctx, arjun_bin, pm_u, rate_limit_rps=ar_rate, timeout_sec=90.0)
+                        found_params = list(ar_out.get("parameters") or [])
+                        ex_ar = ar_out.get("execution")
+                        self.db.record_tool_execution("arjun", status="completed" if ex_ar and ex_ar.exit_code == 0 else "failed")
+                    elif REDIS_URL:
+                        from app.core.celery_app import celery_web_exec_tool
+                        rem_ar = await asyncio.to_thread(
+                            lambda: celery_web_exec_tool.apply_async(
+                                args=("arjun", pm_u),
+                                kwargs={"kwargs": {"rate_limit_rps": ar_rate, "timeout_sec": 90.0}},
+                                queue="web",
+                            ).get(timeout=120)
+                        )
+                        if rem_ar.get("installed"):
+                            found_params = list(rem_ar.get("parameters") or [])
+                            self.db.record_tool_execution("arjun", status="completed" if int(rem_ar.get("exit_code", 0)) == 0 else "failed")
+                    if found_params:
+                        self._record_discovered_endpoint(
+                            project_id=project_id, run_id=run_id, url=pm_u, method="GET",
+                            source="arjun", extra_params=found_params,
+                        )
+                except Exception as exc:
+                    ctx.log(f"Arjun parameter mining warning on {pm_u}: {exc}", level="WARN")
 
         # Stage 5c: Optional Non-Destructive SQLi Assessment (SQLMap / Ghauri)
         sqli_summary: Dict[str, Any] = {}
@@ -1835,6 +1949,98 @@ class ScanOrchestrator:
         return {"run_id": run_id, "task_ids": task_ids, "validation": val}
 
     # --- MODE 3: WEB APPLICATION ASSESSMENT ---
+    def _record_discovered_endpoint(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        url: str,
+        method: str = "GET",
+        source: str = "web_assessor",
+        status_code: Optional[int] = None,
+        extra_params: Optional[List[str]] = None,
+        notes: str = "",
+    ) -> None:
+        clean_url = (url or "").strip()
+        if not clean_url.startswith(("http://", "https://")):
+            return
+        url_params = extract_url_params(clean_url)
+        merged_params = sorted(set(url_params) | {str(p).strip() for p in (extra_params or []) if str(p).strip()})
+        classified = classify_parameters(merged_params)
+        self.db.upsert_discovered_endpoint(
+            project_id=project_id,
+            assessment_run_id=run_id,
+            url=clean_url,
+            method=method,
+            source=source,
+            status_code=status_code,
+            parameters=classified["parameters"],
+            suspected_categories=classified["suspected_categories"],
+            param_hints=classified["param_hints"],
+            notes=notes,
+        )
+
+    def launch_param_mining(self, req: ParamMiningRequest) -> Dict[str, Any]:
+        self._require_valid_project(req.project_id)
+        val = validate_url_list(req.raw_urls, scope_engine=self.scope_engine, project_id=req.project_id)
+        if not val["valid_targets"]:
+            raise ValueError("No valid in-scope URLs provided for parameter mining.")
+        run_id = self._create_run(req.project_id, "param_mining", len(val["valid_targets"]), f"Parameter Mining ({len(val['valid_targets'])} URL(s))")
+
+        async def _runner(ctx: TaskContext) -> Dict[str, Any]:
+            try:
+                custom_paths = self._get_custom_tool_paths()
+                arjun_bin = _find(["arjun"], custom_paths.get("arjun"))
+                summary: List[Dict[str, Any]] = []
+                for item in val["valid_targets"]:
+                    await ctx.checkpoint()
+                    u = item["url"]
+                    ctx.update(phase="param_mining", tool="arjun" if req.use_arjun else "url_param_parser")
+                    found: List[str] = list(extract_url_params(u))
+                    tool_used = "url_param_parser"
+                    if req.use_arjun:
+                        if arjun_bin:
+                            ar_out = await run_arjun_discovery(ctx, arjun_bin, u, rate_limit_rps=req.rate_limit_rps, timeout_sec=120.0)
+                            found = sorted(set(found) | set(ar_out.get("parameters") or []))
+                            tool_used = "arjun"
+                            ex = ar_out.get("execution")
+                            self.db.record_tool_execution("arjun", status="completed" if ex and ex.exit_code == 0 else "failed")
+                        elif REDIS_URL:
+                            from app.core.celery_app import celery_web_exec_tool
+                            rem_ar = await asyncio.to_thread(
+                                lambda: celery_web_exec_tool.apply_async(
+                                    args=("arjun", u),
+                                    kwargs={"kwargs": {"rate_limit_rps": req.rate_limit_rps, "timeout_sec": 120.0}},
+                                    queue="web",
+                                ).get(timeout=150)
+                            )
+                            if rem_ar.get("installed"):
+                                found = sorted(set(found) | set(rem_ar.get("parameters") or []))
+                                tool_used = "arjun"
+                    classified = classify_parameters(found)
+                    self._record_discovered_endpoint(
+                        project_id=req.project_id, run_id=run_id, url=u, method="GET",
+                        source=tool_used, extra_params=found,
+                    )
+                    summary.append({"url": u, "tool": tool_used, "parameters": classified["parameters"], "suspected_categories": classified["suspected_categories"]})
+                self._finish_run(req.project_id, run_id, "completed")
+                return {"results": summary, "total_endpoints": len(summary)}
+            except Exception:
+                self._finish_run(req.project_id, run_id, "failed")
+                raise
+
+        tid = self.task_engine.submit_task(
+            project_id=req.project_id,
+            mode="param_mining",
+            target=val["valid_targets"][0]["url"],
+            tool="arjun + param_classifier",
+            operation="HTTP Parameter Mining & Review Classification",
+            runner=_runner,
+            scan_config=req.model_dump(),
+            module="web",
+        )
+        return {"run_id": run_id, "task_ids": [tid], "validation": val}
+
     def launch_mode3(self, req: Mode3ScanRequest) -> Dict[str, Any]:
         self._require_valid_project(req.project_id)
         validate_risk_request(req.risk_level, req.approve_high_risk_intrusive)
@@ -1930,6 +2136,7 @@ class ScanOrchestrator:
                         parent_asset_id=dom_id,
                         risk_level=req.risk_level,
                         run_js_analysis=req.run_js_analysis,
+                        run_param_mining=req.run_param_mining,
                         run_sqli_check=req.run_sqli_check,
                         sqli_engine=req.sqli_engine,
                         custom_tool_args=req.custom_tool_args,

@@ -5,6 +5,7 @@ import type {
   Asset,
   BurpConfig,
   ChecklistItem,
+  DiscoveredEndpointRecord,
   DiscoveredPortRecord,
   DockerStatus,
   EvidenceData,
@@ -134,6 +135,18 @@ export const api = {
 
   listDiscoveredPorts: (projectId: string, filter = 'all') =>
     request<DiscoveredPortRecord[]>(`/api/projects/${encodeURIComponent(projectId)}/ports?filter=${encodeURIComponent(filter)}`),
+  listDiscoveredEndpoints: (projectId: string, params?: { source?: string; category?: string; q?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.source) qs.set('source', params.source)
+    if (params?.category) qs.set('category', params.category)
+    if (params?.q) qs.set('q', params.q)
+    const s = qs.toString()
+    return request<DiscoveredEndpointRecord[]>(`/api/projects/${encodeURIComponent(projectId)}/endpoints${s ? `?${s}` : ''}`)
+  },
+  clearDiscoveredEndpoints: (projectId: string) =>
+    request<{ deleted_count: number }>(`/api/projects/${encodeURIComponent(projectId)}/endpoints`, { method: 'DELETE' }),
+  launchParamMining: (body: { project_id: string; raw_urls: string; use_arjun?: boolean; rate_limit_rps?: number; custom_tool_args?: Record<string, string> }) =>
+    request<{ run_id: string; task_ids: string[] }>('/api/scans/param-mine', { method: 'POST', body: JSON.stringify(body) }),
   verifyPortAsWeb: (projectId: string, portId: string, body: { is_web: boolean; scheme: 'http' | 'https'; run_web_pipeline: boolean }) =>
     request<{ port_id: string; web_url: string; manual_verified: boolean }>(`/api/projects/${encodeURIComponent(projectId)}/ports/${encodeURIComponent(portId)}/verify-web`, {
       method: 'POST',

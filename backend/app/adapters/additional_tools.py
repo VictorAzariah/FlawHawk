@@ -149,12 +149,18 @@ async def run_nikto_safe(
     nikto_bin: str,
     target_url: str,
     *,
-    timeout_sec: float = 180.0,
+    risk_level: str = "medium",
+    timeout_sec: float = 360.0,
 ) -> tuple[ExecutionResult, List[Dict[str, Any]]]:
     ver = (await probe_version(nikto_bin, ["-Version"])) or "unknown"
+    r_lvl = (risk_level or "medium").lower().strip()
     with tempfile.TemporaryDirectory(prefix="flawhawk_nikto_") as tmpdir:
         out_path = Path(tmpdir) / "nikto.json"
-        args = [nikto_bin, "-h", target_url, "-Tuning", "12", "-Pause", "1", "-maxtime", "90s", "-Format", "json", "-o", str(out_path)]
+        if r_lvl == "low":
+            args = [nikto_bin, "-h", target_url, "-Tuning", "12", "-Pause", "1", "-maxtime", "90s", "-Format", "json", "-o", str(out_path)]
+        else:
+            # Standard comprehensive Nikto tuning excluding category 6 (Denial of Service)
+            args = [nikto_bin, "-h", target_url, "-Tuning", "12345789abc", "-maxtime", "300s", "-Format", "json", "-o", str(out_path)]
         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=timeout_sec, tool_version=ver)
         raw = out_path.read_text(encoding="utf-8", errors="ignore") if out_path.is_file() else ""
         return res, parse_nikto_json(raw, target_url)

@@ -333,6 +333,22 @@ export interface DiscoveredPortRecord {
   updated_at: string
 }
 
+export interface DiscoveredEndpointRecord {
+  id: string
+  project_id: string
+  assessment_run_id: string
+  url: string
+  method: string
+  source: string
+  status_code?: number | null
+  parameters: string[]
+  suspected_categories: string[]
+  param_hints: Record<string, string[]>
+  notes: string
+  created_at: string
+  updated_at: string
+}
+
 export interface ToolsSummary {
   platform: string
   tools: ToolStatus[]

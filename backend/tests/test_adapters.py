@@ -101,10 +101,11 @@ def test_nuclei_safe_tags_and_jsonl_parser():
     assert "-rl" in cmd_default and "10" in cmd_default
 
     cmd_low = build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080", risk_level="low")
-    assert "-tags" not in cmd_low
+    assert "-tags" in cmd_low
     assert "-etags" in cmd_low
-    assert "dos,exploit,bruteforce,brute-force,fuzz" in cmd_low
-    assert "-rl" in cmd_low and "3" in cmd_low
+    etags_low = cmd_low[cmd_low.index("-etags") + 1]
+    assert "dos" in etags_low and "exploit" in etags_low and "bruteforce" in etags_low
+    assert "-rl" in cmd_low and "1" in cmd_low
 
     with pytest.raises(UnsafeArgumentError):
         build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080", tags=["exploit"])
