@@ -41,6 +41,7 @@ export function WebAssessmentPage({
   const [runDnsTls, setRunDnsTls] = useState(true)
   const [runJsAnalysis, setRunJsAnalysis] = useState(true)
   const [runParamMining, setRunParamMining] = useState(false)
+  const [runPassiveArchive, setRunPassiveArchive] = useState(true)
   const [runSqliCheck, setRunSqliCheck] = useState(false)
   const [sqliEngine, setSqliEngine] = useState<'auto' | 'sqlmap' | 'ghauri'>('auto')
   const [riskLevel, setRiskLevel] = useState<RiskLevel>('medium')
@@ -56,6 +57,7 @@ export function WebAssessmentPage({
   const [endpoints, setEndpoints] = useState<DiscoveredEndpointRecord[]>([])
   const [epSource, setEpSource] = useState('')
   const [epCat, setEpCat] = useState('')
+  const [epWorkingOnly, setEpWorkingOnly] = useState(false)
   const [epQuery, setEpQuery] = useState('')
   const [epLoading, setEpLoading] = useState(false)
 
@@ -222,7 +224,7 @@ export function WebAssessmentPage({
             </label>
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runWapiti} onChange={(e) => setRunWapiti(e.target.checked)} className="accent-cyan-500" />
-              Stage 5: Wapiti safe profile
+              Stage 5: Wapiti ({riskLevel === 'low' ? 'safe modules' : 'default modules'})
             </label>
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runWhatweb} onChange={(e) => setRunWhatweb(e.target.checked)} className="accent-cyan-500" />
@@ -243,6 +245,10 @@ export function WebAssessmentPage({
             <label className="flex items-center gap-2 text-cyan-200 cursor-pointer">
               <input type="checkbox" checked={runParamMining} onChange={(e) => setRunParamMining(e.target.checked)} className="accent-cyan-500" />
               Parameter Mining (Arjun + review hints)
+            </label>
+            <label className="flex items-center gap-2 text-emerald-200 cursor-pointer">
+              <input type="checkbox" checked={runPassiveArchive} onChange={(e) => setRunPassiveArchive(e.target.checked)} className="accent-emerald-500" />
+              urlscan.io + Wayback CDX (public sites + live check)
             </label>
             <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
               <input type="checkbox" checked={runSqliCheck} onChange={(e) => setRunSqliCheck(e.target.checked)} className="accent-amber-500" />
@@ -322,6 +328,7 @@ export function WebAssessmentPage({
                     run_dns_tls_audit: runDnsTls,
                     run_js_analysis: runJsAnalysis,
                     run_param_mining: runParamMining,
+                    run_passive_archive: runPassiveArchive,
                     run_sqli_check: runSqliCheck,
                     sqli_engine: sqliEngine,
                     risk_level: riskLevel,
@@ -461,6 +468,8 @@ export function WebAssessmentPage({
               <option value="">All Sources</option>
               <option value="katana">katana</option>
               <option value="katana_js">katana_js</option>
+              <option value="urlscan">urlscan</option>
+              <option value="wayback_cdx">wayback_cdx</option>
               <option value="pathplunderer">pathplunderer</option>
               <option value="gobuster">gobuster</option>
               <option value="feroxbuster">feroxbuster</option>
@@ -475,6 +484,10 @@ export function WebAssessmentPage({
                 <option key={k} value={k}>{v.label}</option>
               ))}
             </select>
+            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#050505] border border-zinc-800 text-emerald-300 cursor-pointer">
+              <input type="checkbox" checked={epWorkingOnly} onChange={(e) => setEpWorkingOnly(e.target.checked)} className="accent-emerald-500" />
+              Working (2xx/3xx)
+            </label>
           </div>
 
           <div className="overflow-auto max-h-[460px] border border-zinc-800/80 rounded">
@@ -490,19 +503,33 @@ export function WebAssessmentPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
-                {endpoints.length === 0 && (
+                {endpoints.filter((ep) => !epWorkingOnly || (ep.status_code != null && ep.status_code >= 200 && ep.status_code < 400)).length === 0 && (
                   <tr>
                     <td colSpan={6} className="p-4 text-zinc-500 text-center">
-                      No endpoints collected yet. Run Mode 3 Web Assessment, Katana Crawl, or Parameter Mining.
+                      No endpoints match current filter. Run Mode 3 Web Assessment, Katana Crawl, or Parameter Mining.
                     </td>
                   </tr>
                 )}
-                {endpoints.map((ep) => (
+                {endpoints
+                  .filter((ep) => !epWorkingOnly || (ep.status_code != null && ep.status_code >= 200 && ep.status_code < 400))
+                  .map((ep) => (
                   <tr key={ep.id} className="hover:bg-[#101010]">
                     <td className="p-2.5 font-mono text-[11px] text-zinc-100 break-all max-w-md">{ep.url}</td>
                     <td className="p-2.5 font-mono text-[11px] text-cyan-300">{ep.method}</td>
                     <td className="p-2.5 text-[11px] text-zinc-400">{ep.source}</td>
-                    <td className="p-2.5 font-mono text-[11px] text-zinc-300">{ep.status_code ?? '-'}</td>
+                    <td className="p-2.5 font-mono text-[11px]">
+                      {ep.status_code == null ? (
+                        <span className="text-zinc-600">-</span>
+                      ) : ep.status_code >= 200 && ep.status_code < 300 ? (
+                        <span className="text-emerald-400">{ep.status_code}</span>
+                      ) : ep.status_code >= 300 && ep.status_code < 400 ? (
+                        <span className="text-cyan-400">{ep.status_code}</span>
+                      ) : ep.status_code === 401 || ep.status_code === 403 ? (
+                        <span className="text-amber-400">{ep.status_code}</span>
+                      ) : (
+                        <span className="text-rose-400">{ep.status_code}</span>
+                      )}
+                    </td>
                     <td className="p-2.5 font-mono text-[11px] text-emerald-300">
                       {ep.parameters.length > 0 ? ep.parameters.join(', ') : <span className="text-zinc-600">-</span>}
                     </td>

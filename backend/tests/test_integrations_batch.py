@@ -1,0 +1,264 @@
+"""Tests for Wapiti default-on-medium, metadata-only searchsploit, surface-ip-inventory, and passive archive intel."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.adapters.base import ExecutionResult, UnsafeArgumentError
+from app.adapters.surface_ip_adapter import SurfaceIpInventoryAdapter, parse_ips_file
+from app.adapters.wapiti_adapter import (
+    WAPITI_SAFE_MODULES,
+    build_safe_wapiti_command,
+    select_wapiti_modules,
+)
+from app.services.passive_url_intel import (
+    check_urls_liveness,
+    fetch_urlscan_endpoints,
+    fetch_wayback_cdx_endpoints,
+    is_public_domain,
+)
+
+SEARCHSPLOIT_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "searchsploit_meta.py"
+
+
+@pytest.fixture()
+def api_client(test_app):
+    with TestClient(test_app) as client:
+        yield client, test_app
+
+
+def _create_project(client: TestClient, name: str = "IntegrationsBatchProj") -> str:
+    resp = client.post(
+        "/api/projects",
+        json={
+            "name": name,
+            "description": "Integration batch tests",
+            "notes": "",
+            "scope": {
+                "authorized_ips": ["127.0.0.1"],
+                "authorized_cidrs": ["203.0.113.0/24"],
+                "authorized_domains": ["example.com"],
+                "excluded_ips": [],
+                "excluded_domains": [],
+                "permitted_categories": ["web_assessment", "reconnaissance", "port_scan"],
+                "testing_window_enabled": False,
+                "testing_window_start": "00:00",
+                "testing_window_end": "23:59",
+                "rate_limit_rps": 5.0,
+                "max_concurrent_targets": 2,
+                "authorization_notes": "Unit test",
+                "contact_info": "qa@local",
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["id"]
+
+
+def test_wapiti_risk_tiers_and_forbidden_modules():
+    assert select_wapiti_modules(None, risk_level="low") == WAPITI_SAFE_MODULES
+    for lvl in ("medium", "high"):
+        mods = select_wapiti_modules(None, risk_level=lvl)
+        assert mods == ["common", "-exec", "-shellshock", "-buster", "-brute_login_form"]
+
+    cmd_low = build_safe_wapiti_command("wapiti", "http://127.0.0.1:8080", "/tmp/out.json", risk_level="low")
+    assert cmd_low[cmd_low.index("--max-scan-time") + 1] == "90"
+    assert cmd_low[cmd_low.index("-m") + 1] == ",".join(WAPITI_SAFE_MODULES)
+
+    cmd_med = build_safe_wapiti_command("wapiti", "http://127.0.0.1:8080", "/tmp/out.json", risk_level="medium")
+    assert cmd_med[cmd_med.index("--max-scan-time") + 1] == "240"
+    assert cmd_med[cmd_med.index("-m") + 1] == "common,-exec,-shellshock,-buster,-brute_login_form"
+
+    # Explicit intrusive modules require approval across all risk levels
+    with pytest.raises(UnsafeArgumentError):
+        select_wapiti_modules(["sql"], approve_intrusive=False, risk_level="low")
+    with pytest.raises(UnsafeArgumentError):
+        select_wapiti_modules(["sql"], approve_intrusive=False, risk_level="medium")
+    assert "sql" in select_wapiti_modules(["sql"], approve_intrusive=True, risk_level="medium")
+
+    # Forbidden modules always blocked even with approval
+    for forbidden in ("exec", "shellshock", "buster", "brute_login_form"):
+        with pytest.raises(UnsafeArgumentError):
+            select_wapiti_modules([forbidden], approve_intrusive=True, risk_level="high")
+
+
+def test_searchsploit_meta_cli_lookup_and_blocks_mirror(tmp_path: Path):
+    csv_file = tmp_path / "files_exploits.csv"
+    csv_file.write_text(
+        "id,file,description,date_published,author,type,platform,port,date_added,date_updated,verified,codes,tags,aliases,screenshot_url,application_url,source_url\n"
+        '50383,exploits/multiple/webapps/50383.sh,"Apache HTTP Server 2.4.49 - Path Traversal",2021-10-05,Tester,webapps,multiple,,2021-10-05,2021-10-05,1,CVE-2021-41773,,,,,\n'
+        '99999,exploits/linux/remote/99999.py,"OpenSSH 8.9 - Sample Advisory",2023-01-01,Tester,remote,linux,,2023-01-01,2023-01-01,1,CVE-2023-0001,,,,,\n',
+        encoding="utf-8",
+    )
+    env = {"EXPLOITDB_CSV_PATH": str(csv_file)}
+
+    p_json = subprocess.run(
+        [sys.executable, str(SEARCHSPLOIT_SCRIPT), "-j", "Apache 2.4.49"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert p_json.returncode == 0, p_json.stderr
+    data = json.loads(p_json.stdout)
+    assert data["DB_MODE"] == "metadata_only"
+    assert len(data["RESULTS_EXPLOIT"]) == 1
+    assert data["RESULTS_EXPLOIT"][0]["EDB-ID"] == "50383"
+    assert data["RESULTS_EXPLOIT"][0]["URL"] == "https://www.exploit-db.com/exploits/50383"
+
+    p_cve = subprocess.run(
+        [sys.executable, str(SEARCHSPLOIT_SCRIPT), "--cve", "-j", "CVE-2021-41773"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert p_cve.returncode == 0
+    assert len(json.loads(p_cve.stdout)["RESULTS_EXPLOIT"]) == 1
+
+    # Mirror (-m) and examine (-x) must be refused
+    for flag in ("-m", "-x"):
+        p_blk = subprocess.run(
+            [sys.executable, str(SEARCHSPLOIT_SCRIPT), flag, "50383"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        assert p_blk.returncode == 2
+        assert "disabled" in p_blk.stderr.lower()
+
+
+def test_surface_ip_adapter_parsing_scope_and_redaction(tmp_path: Path):
+    ips_file = tmp_path / "ips.txt"
+    ips_file.write_text("# comment\n203.0.113.10\n203.0.113.10\nnot-an-ip\n 198.51.100.5 \n", encoding="utf-8")
+    assert parse_ips_file(ips_file) == ["203.0.113.10", "198.51.100.5"]
+
+    captured: dict = {}
+
+    async def _fake_exec(ctx, args, cwd=None, timeout_sec=None, tool_version="", env=None, redact_values=None):
+        captured["args"] = list(args)
+        captured["env"] = dict(env or {})
+        captured["redact_values"] = list(redact_values or [])
+        out_path = Path(args[args.index("--output") + 1])
+        out_path.write_text("203.0.113.42\n", encoding="utf-8")
+        if "--scope" in args:
+            captured["scope_json"] = json.loads(Path(args[args.index("--scope") + 1]).read_text(encoding="utf-8"))
+        return ExecutionResult(
+            command=args, command_str="surface-ip-inventory ...", working_directory=cwd or "",
+            tool_version="1.0.0", exit_code=0, stdout="", stderr="",
+        )
+
+    adapter = SurfaceIpInventoryAdapter(custom_path="/usr/bin/true")
+    with (
+        patch("app.adapters.surface_ip_adapter.probe_version", new=AsyncMock(return_value="1.0.0")),
+        patch("app.adapters.surface_ip_adapter.run_managed_subprocess", side_effect=_fake_exec),
+    ):
+        res, ips = asyncio.run(
+            adapter.collect(
+                None,
+                providers=["urlscan", "shodan"],
+                query="example.com",
+                scope_domains=["*.example.com"],
+                scope_cidrs=["203.0.113.0/24"],
+                api_keys={"shodan_api_key": "SUPER_SECRET_SHODAN_KEY"},
+            )
+        )
+    assert res.exit_code == 0
+    assert ips == ["203.0.113.42"]
+    assert "--authorized" in captured["args"]
+    assert "--no-banner" in captured["args"]
+    assert captured["scope_json"] == {"cidrs": ["203.0.113.0/24"], "domains": ["example.com"]}
+    assert captured["env"]["SHODAN_API_KEY"] == "SUPER_SECRET_SHODAN_KEY"
+    assert "SUPER_SECRET_SHODAN_KEY" in captured["redact_values"]
+
+
+def test_surface_ip_api_requires_explicit_authorization(api_client):
+    client, _ = api_client
+    pid = _create_project(client)
+    resp = client.post(
+        "/api/scans/surface-ip-inventory",
+        json={
+            "project_id": pid,
+            "query": "example.com",
+            "providers": ["urlscan"],
+            "explicit_authorization": False,
+        },
+    )
+    assert resp.status_code == 400
+    assert "authorization" in resp.json()["detail"].lower()
+
+
+def test_passive_url_intel_domain_guard_archive_filters_and_liveness():
+    for non_public in ("127.0.0.1", "::1", "localhost", "192.168.1.10", "app.local", "api.internal", "intranet"):
+        assert not is_public_domain(non_public), non_public
+    assert is_public_domain("example.com")
+    assert is_public_domain("sub.example.org")
+
+    def _mock_client(get_payload, status_code=200):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.json.return_value = get_payload
+        inst = AsyncMock()
+        inst.get = AsyncMock(return_value=resp)
+        inst.__aenter__ = AsyncMock(return_value=inst)
+        inst.__aexit__ = AsyncMock(return_value=False)
+        return inst
+
+    urlscan_payload = {
+        "results": [
+            {"page": {"url": "https://app.example.com/login?next=/home"}, "task": {"url": "https://app.example.com/logo.png"}},
+            {"page": {"url": "https://evil.org/phish"}, "task": {"url": ""}},
+        ]
+    }
+    wayback_payload = [
+        ["original"],
+        ["https://example.com/api/v1/users?id=7"],
+        ["https://example.com/static/site.css"],
+        ["https://other-domain.net/secret"],
+        ["https://sub.example.com/admin"],
+    ]
+
+    with patch("app.services.passive_url_intel.httpx.AsyncClient", return_value=_mock_client(urlscan_payload)):
+        us = asyncio.run(fetch_urlscan_endpoints("example.com"))
+    assert us == ["https://app.example.com/login?next=/home"]
+
+    with patch("app.services.passive_url_intel.httpx.AsyncClient", return_value=_mock_client(wayback_payload)):
+        wb = asyncio.run(fetch_wayback_cdx_endpoints("example.com"))
+    assert wb == ["https://example.com/api/v1/users?id=7", "https://sub.example.com/admin"]
+
+    # Non-public targets must never call external APIs
+    with patch("app.services.passive_url_intel.httpx.AsyncClient") as cls_mock:
+        assert asyncio.run(fetch_urlscan_endpoints("127.0.0.1")) == []
+        assert asyncio.run(fetch_wayback_cdx_endpoints("lab.local")) == []
+        cls_mock.assert_not_called()
+
+    # Liveness checker: HEAD 405 -> GET fallback 200; out-of-scope returns None without HTTP request
+    fake_scope = SimpleNamespace(
+        check_target=lambda pid, url, cat: SimpleNamespace(allowed=("example.com" in url))
+    )
+    live_client = AsyncMock()
+    live_client.head = AsyncMock(side_effect=lambda u: SimpleNamespace(status_code=405 if "/fallback" in u else 200))
+    live_client.get = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    live_client.__aenter__ = AsyncMock(return_value=live_client)
+    live_client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("app.services.passive_url_intel.httpx.AsyncClient", return_value=live_client):
+        res_map = asyncio.run(
+            check_urls_liveness(
+                [
+                    "https://example.com/ok",
+                    "https://example.com/fallback",
+                    "https://blocked.test/skip",
+                ],
+                scope_engine=fake_scope,
+                project_id="p1",
+            )
+        )
+    assert res_map == {
+        "https://example.com/ok": 200,
+        "https://example.com/fallback": 200,
+        "https://blocked.test/skip": None,
+    }
+    assert live_client.head.call_count == 2
+    assert live_client.get.call_count == 1

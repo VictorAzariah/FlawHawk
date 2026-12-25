@@ -147,6 +147,10 @@ export const api = {
     request<{ deleted_count: number }>(`/api/projects/${encodeURIComponent(projectId)}/endpoints`, { method: 'DELETE' }),
   launchParamMining: (body: { project_id: string; raw_urls: string; use_arjun?: boolean; rate_limit_rps?: number; custom_tool_args?: Record<string, string> }) =>
     request<{ run_id: string; task_ids: string[] }>('/api/scans/param-mine', { method: 'POST', body: JSON.stringify(body) }),
+  getSurfaceIpStatus: () =>
+    request<{ installed: boolean; path?: string | null; version?: string | null; free_providers?: string[]; supported_providers?: string[] }>('/api/tools/surface-ip-inventory/status'),
+  launchSurfaceIpInventory: (body: Record<string, unknown>) =>
+    request<{ run_id: string; task_ids: string[] }>('/api/scans/surface-ip-inventory', { method: 'POST', body: JSON.stringify(body) }),
   verifyPortAsWeb: (projectId: string, portId: string, body: { is_web: boolean; scheme: 'http' | 'https'; run_web_pipeline: boolean }) =>
     request<{ port_id: string; web_url: string; manual_verified: boolean }>(`/api/projects/${encodeURIComponent(projectId)}/ports/${encodeURIComponent(portId)}/verify-web`, {
       method: 'POST',

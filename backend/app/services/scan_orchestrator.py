@@ -31,6 +31,7 @@ from app.adapters.nuclei_adapter import NucleiAdapter
 from app.adapters.offat_adapter import OffatAdapter, scan_source_routes_static
 from app.adapters.path_discovery import DirectoryDiscoveryService
 from app.adapters.sqli_adapter import SQLiAssessmentAdapter
+from app.adapters.surface_ip_adapter import SurfaceIpInventoryAdapter
 from app.adapters.wapiti_adapter import WapitiAdapter
 from app.adapters.web_tools import find_httpx_bin, find_wpscan_bin, split_safe_custom_args
 from app.config import REDIS_URL, detect_subdomain_wordlist
@@ -56,9 +57,16 @@ from app.models.schemas import (
     ParamMiningRequest,
     RedTeamReconRequest,
     SubdomainScanRequest,
+    SurfaceIpInventoryRequest,
     WapitiScanRequest,
 )
 from app.services.param_classifier import classify_parameters, extract_url_params
+from app.services.passive_url_intel import (
+    check_urls_liveness,
+    fetch_urlscan_endpoints,
+    fetch_wayback_cdx_endpoints,
+    is_public_domain,
+)
 from app.services.api_assessor import ApiAssessor
 from app.services.auth_posture import AuthPostureService
 from app.services.cloud_assessor import CloudAssessor
@@ -677,6 +685,7 @@ class ScanOrchestrator:
         risk_level: str = "medium",
         run_js_analysis: bool = True,
         run_param_mining: bool = False,
+        run_passive_archive: bool = True,
         run_sqli_check: bool = False,
         sqli_engine: str = "auto",
         custom_tool_args: Optional[Dict[str, str]] = None,
@@ -1116,6 +1125,49 @@ class ScanOrchestrator:
                 project_id=project_id, run_id=run_id, url=str(sp_u), method="GET", source="api_spec"
             )
 
+        # Stage 4b: Passive Public Archive Discovery (`urlscan.io` + Wayback Machine CDX) & liveness check
+        if run_passive_archive:
+            arch_host = (domain or urlparse(url).hostname or "").strip().lower()
+            if is_public_domain(arch_host):
+                await ctx.checkpoint()
+                ctx.update(phase="stage4_passive_archive_intel", tool="urlscan + wayback_cdx")
+                try:
+                    us_urls, wb_urls = await asyncio.gather(
+                        fetch_urlscan_endpoints(arch_host, limit=150),
+                        fetch_wayback_cdx_endpoints(arch_host, limit=400),
+                    )
+                    combined_archive = list(dict.fromkeys(us_urls + wb_urls))
+                    liveness_map = await check_urls_liveness(
+                        combined_archive,
+                        scope_engine=self.scope_engine,
+                        project_id=project_id,
+                        max_check=120,
+                        concurrency=4,
+                        timeout_sec=5.0,
+                        proxy_url=eff_proxy,
+                    )
+                    for u_item in us_urls:
+                        if self.scope_engine.check_target(project_id, u_item, "web_assessment").allowed:
+                            self._record_discovered_endpoint(
+                                project_id=project_id, run_id=run_id, url=u_item, method="GET",
+                                source="urlscan", status_code=liveness_map.get(u_item),
+                            )
+                    for w_item in wb_urls:
+                        if self.scope_engine.check_target(project_id, w_item, "web_assessment").allowed:
+                            self._record_discovered_endpoint(
+                                project_id=project_id, run_id=run_id, url=w_item, method="GET",
+                                source="wayback_cdx", status_code=liveness_map.get(w_item),
+                            )
+                    live_cnt = sum(1 for code in liveness_map.values() if code is not None and 200 <= code < 400)
+                    ctx.log(
+                        f"Passive archive intel ({arch_host}): urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, "
+                        f"checked={len(liveness_map)}, working_2xx_3xx={live_cnt}."
+                    )
+                except Exception as exc:
+                    ctx.log(f"Passive archive intel warning ({arch_host}): {exc}", level="WARN")
+            else:
+                ctx.log(f"Skipping urlscan.io / Wayback CDX for non-public target '{arch_host}'.")
+
         # Stage 5: Optional Specialized Web Checks (Wapiti / WhatWeb / Nikto / OFFAT Spec Analysis)
         discovered_specs = list(crawl_res.get("api_specs") or [])
         for ep_item in (dir_summary.get("endpoints") or []):
@@ -1160,11 +1212,13 @@ class ScanOrchestrator:
             await ctx.checkpoint()
             wapiti = WapitiAdapter(custom_paths.get("wapiti"))
             if wapiti.is_available():
-                ctx.update(phase="stage5_wapiti_safe", tool="wapiti")
+                ctx.update(phase=f"stage5_wapiti_{risk_level}", tool="wapiti")
                 t0 = time.monotonic()
                 try:
                     extra_wapiti = split_safe_custom_args(str((custom_tool_args or {}).get("wapiti") or ""))
-                    w_res, w_findings = await wapiti.scan_target(ctx, url, approve_intrusive=False, proxy_url=eff_proxy, extra_args=extra_wapiti or None)
+                    w_res, w_findings = await wapiti.scan_target(
+                        ctx, url, approve_intrusive=(risk_level != "low"), risk_level=risk_level, proxy_url=eff_proxy, extra_args=extra_wapiti or None
+                    )
                     self.db.record_tool_execution("wapiti", status="completed" if w_res.exit_code == 0 else "failed", error=w_res.stderr[:200], duration_sec=time.monotonic() - t0)
                     self._record_evidence(
                         project_id=project_id, task_id=ctx.task_id, artifact_type="wapiti_json",
@@ -1181,6 +1235,33 @@ class ScanOrchestrator:
                             recommended_fix=wf["recommended_fix"], references=wf.get("references") or [], assessment_run_id=run_id,
                         )
                         findings_created += 1
+                except Exception as exc:
+                    self.db.record_tool_execution("wapiti", status="failed", error=str(exc), duration_sec=time.monotonic() - t0)
+            elif REDIS_URL:
+                try:
+                    from app.core.celery_app import celery_web_exec_tool
+                    ctx.update(phase=f"stage5_wapiti_{risk_level}_worker", tool="wapiti")
+                    t0 = time.monotonic()
+                    extra_wapiti = split_safe_custom_args(str((custom_tool_args or {}).get("wapiti") or ""))
+                    rem_wp = await asyncio.to_thread(
+                        lambda: celery_web_exec_tool.apply_async(
+                            args=("wapiti", url),
+                            kwargs={"kwargs": {"approve_intrusive": risk_level != "low", "risk_level": risk_level, "extra_args": extra_wapiti or None}},
+                            queue="web",
+                        ).get(timeout=330)
+                    )
+                    if rem_wp.get("installed"):
+                        self.db.record_tool_execution("wapiti", status="completed" if int(rem_wp.get("exit_code", 0)) == 0 else "failed", error=str(rem_wp.get("stderr", ""))[:200], duration_sec=time.monotonic() - t0)
+                        for wf in (rem_wp.get("findings") or []):
+                            self.findings.upsert_finding(
+                                project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
+                                service="http/https", title=wf["title"], description=wf["description"],
+                                severity=wf["severity"], confidence=wf["confidence"], evidence=wf["evidence"],
+                                affected_endpoint=wf["affected_endpoint"], detection_tool="wapiti",
+                                tool_version=str(rem_wp.get("tool_version", "")), assessment_method=str(rem_wp.get("command_str", "")),
+                                recommended_fix=wf["recommended_fix"], references=wf.get("references") or [], assessment_run_id=run_id,
+                            )
+                            findings_created += 1
                 except Exception as exc:
                     self.db.record_tool_execution("wapiti", status="failed", error=str(exc), duration_sec=time.monotonic() - t0)
 
@@ -2041,6 +2122,88 @@ class ScanOrchestrator:
         )
         return {"run_id": run_id, "task_ids": [tid], "validation": val}
 
+    def launch_surface_ip_inventory(self, req: SurfaceIpInventoryRequest) -> Dict[str, Any]:
+        self._require_valid_project(req.project_id)
+        if not req.explicit_authorization:
+            raise ValueError("Explicit authorization confirmation is required before running surface-ip-inventory.")
+        scope = self.scope_engine.get_scope(req.project_id)
+        doms = sorted(set(req.scope_domains or []) | set(scope.authorized_domains or []))
+        cidrs = sorted(set(req.scope_cidrs or []) | set(scope.authorized_cidrs or []))
+        run_id = self._create_run(req.project_id, "redteam", len(req.providers), f"Surface IP Inventory ({','.join(req.providers)})")
+
+        async def _runner(ctx: TaskContext) -> Dict[str, Any]:
+            try:
+                adapter = SurfaceIpInventoryAdapter(self._get_custom_tool_paths().get("surface_ip_inventory"))
+                if not adapter.is_available():
+                    raise RuntimeError("surface-ip-inventory is not installed in this environment.")
+                ctx.update(phase="surface_ip_inventory", tool="surface-ip-inventory")
+                res, ips = await adapter.collect(
+                    ctx,
+                    providers=req.providers,
+                    query=req.query,
+                    scope_domains=doms,
+                    scope_cidrs=cidrs,
+                    max_results=req.max_results,
+                    api_keys={
+                        "shodan_api_key": req.shodan_api_key,
+                        "fofa_key": req.fofa_key,
+                        "fofa_email": req.fofa_email,
+                        "censys_api_token": req.censys_api_token,
+                        "censys_api_id": req.censys_api_id,
+                        "censys_api_secret": req.censys_api_secret,
+                        "zoomeye_api_key": req.zoomeye_api_key,
+                    },
+                )
+                self._record_evidence(
+                    project_id=req.project_id,
+                    task_id=ctx.task_id,
+                    artifact_type="surface_ip_inventory",
+                    tool="surface-ip-inventory",
+                    tool_version=res.tool_version,
+                    target=req.query,
+                    executed_command=res.command_str,
+                    summary=f"Collected {len(ips)} unique IP(s), exit={res.exit_code}",
+                )
+                verified_cnt = 0
+                for ip_str in ips:
+                    in_scope = self.scope_engine.check_target(req.project_id, ip_str, "port_scan").allowed
+                    if in_scope:
+                        verified_cnt += 1
+                    self.assets.upsert_asset(
+                        project_id=req.project_id,
+                        asset_type="ip",
+                        value=ip_str,
+                        ip_address=ip_str,
+                        verification_status="verified" if in_scope else "unverified",
+                        discovery_source="surface_ip_inventory",
+                        metadata={"query": req.query, "providers": req.providers},
+                    )
+                self.db.record_tool_execution("surface-ip-inventory", status="completed" if res.exit_code == 0 else "failed", error=res.stderr[:200])
+                self._finish_run(req.project_id, run_id, "completed")
+                return {
+                    "query": req.query,
+                    "providers": req.providers,
+                    "ips_collected": len(ips),
+                    "ips_in_scope": verified_cnt,
+                    "ips_staged_unverified": len(ips) - verified_cnt,
+                    "ips": ips[:200],
+                }
+            except Exception:
+                self._finish_run(req.project_id, run_id, "failed")
+                raise
+
+        tid = self.task_engine.submit_task(
+            project_id=req.project_id,
+            mode="redteam",
+            target=req.query,
+            tool="surface-ip-inventory",
+            operation="Surface IP Inventory (Passive OSINT)",
+            runner=_runner,
+            scan_config={k: v for k, v in req.model_dump().items() if "key" not in k and "token" not in k and "secret" not in k},
+            module="redteam",
+        )
+        return {"run_id": run_id, "task_ids": [tid]}
+
     def launch_mode3(self, req: Mode3ScanRequest) -> Dict[str, Any]:
         self._require_valid_project(req.project_id)
         validate_risk_request(req.risk_level, req.approve_high_risk_intrusive)
@@ -2137,6 +2300,7 @@ class ScanOrchestrator:
                         risk_level=req.risk_level,
                         run_js_analysis=req.run_js_analysis,
                         run_param_mining=req.run_param_mining,
+                        run_passive_archive=req.run_passive_archive,
                         run_sqli_check=req.run_sqli_check,
                         sqli_engine=req.sqli_engine,
                         custom_tool_args=req.custom_tool_args,

@@ -32,6 +32,7 @@ from app.models.schemas import (
     PortWebVerifyRequest,
     RedTeamReconRequest,
     SubdomainScanRequest,
+    SurfaceIpInventoryRequest,
     URLValidationRequest,
     WapitiScanRequest,
 )
@@ -484,6 +485,20 @@ async def api_clear_project_endpoints(project_id: str, request: Request) -> Dict
 async def api_launch_param_mining(payload: ParamMiningRequest, request: Request) -> Dict[str, Any]:
     try:
         return request.app.state.container.orchestrator.launch_param_mining(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/tools/surface-ip-inventory/status")
+async def api_surface_ip_status() -> Dict[str, Any]:
+    from app.adapters.surface_ip_adapter import SurfaceIpInventoryAdapter
+    return await SurfaceIpInventoryAdapter().status()
+
+
+@router.post("/scans/surface-ip-inventory")
+async def api_launch_surface_ip_inventory(payload: SurfaceIpInventoryRequest, request: Request) -> Dict[str, Any]:
+    try:
+        return request.app.state.container.orchestrator.launch_surface_ip_inventory(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

@@ -34,23 +34,29 @@ def select_wapiti_modules(
     requested: Optional[List[str]] = None,
     *,
     approve_intrusive: bool = False,
+    risk_level: str = "medium",
 ) -> List[str]:
+    r_lvl = (risk_level or "medium").lower().strip()
     if not requested:
-        return list(WAPITI_SAFE_MODULES)
+        if r_lvl == "low":
+            return list(WAPITI_SAFE_MODULES)
+        # MEDIUM / HIGH: run Wapiti's default module set while still blocking forbidden modules
+        return ["common", "-exec", "-shellshock", "-buster", "-brute_login_form"]
 
     clean: List[str] = []
     for raw in requested:
         mod = raw.strip().lower().split(":", 1)[0]
         if not mod:
             continue
-        if mod in WAPITI_FORBIDDEN_MODULES:
+        bare = mod.lstrip("-")
+        if bare in WAPITI_FORBIDDEN_MODULES and not mod.startswith("-"):
             raise UnsafeArgumentError(f"Wapiti module '{mod}' is disabled by FlawHawk safety policy.")
-        if mod in WAPITI_APPROVAL_MODULES and not approve_intrusive:
+        if bare in WAPITI_APPROVAL_MODULES and not mod.startswith("-") and not approve_intrusive:
             raise UnsafeArgumentError(
                 f"Wapiti module '{mod}' may submit active state/injection probes and requires explicit approval."
             )
         clean.append(raw.strip().lower())
-    return clean or list(WAPITI_SAFE_MODULES)
+    return clean or (list(WAPITI_SAFE_MODULES) if r_lvl == "low" else ["common", "-exec", "-shellshock", "-buster", "-brute_login_form"])
 
 
 def build_safe_wapiti_command(
@@ -60,12 +66,15 @@ def build_safe_wapiti_command(
     *,
     modules: Optional[List[str]] = None,
     approve_intrusive: bool = False,
-    max_scan_time_sec: int = 90,
+    risk_level: str = "medium",
+    max_scan_time_sec: Optional[int] = None,
     scope: str = "folder",
     proxy_url: str = "",
     extra_args: Optional[List[str]] = None,
 ) -> List[str]:
-    mods = select_wapiti_modules(modules, approve_intrusive=approve_intrusive)
+    r_lvl = (risk_level or "medium").lower().strip()
+    mods = select_wapiti_modules(modules, approve_intrusive=approve_intrusive, risk_level=r_lvl)
+    eff_time = max_scan_time_sec if max_scan_time_sec is not None else (90 if r_lvl == "low" else 240)
     safe_scope = scope if scope in ("url", "page", "folder", "subdomain", "domain") else "folder"
     args = [
         wapiti_bin,
@@ -76,7 +85,7 @@ def build_safe_wapiti_command(
         "--scope",
         safe_scope,
         "--max-scan-time",
-        str(max(15, min(int(max_scan_time_sec), 300))),
+        str(max(15, min(int(eff_time), 300))),
         "--max-links-per-page",
         "25",
         "--max-files-per-dir",
@@ -168,8 +177,9 @@ class WapitiAdapter:
         *,
         modules: Optional[List[str]] = None,
         approve_intrusive: bool = False,
+        risk_level: str = "medium",
         proxy_url: str = "",
-        timeout_sec: float = 150.0,
+        timeout_sec: float = 300.0,
         extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[Dict[str, Any]]]:
         if not self.binary:
@@ -183,6 +193,7 @@ class WapitiAdapter:
                 str(out_file),
                 modules=modules,
                 approve_intrusive=approve_intrusive,
+                risk_level=risk_level,
                 proxy_url=proxy_url,
                 extra_args=extra_args,
             )

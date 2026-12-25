@@ -41,6 +41,12 @@ export function RedTeamPage({
 
   // Optional BloodHound AD recon & import
   const [bhStatus, setBhStatus] = useState<Record<string, unknown> | null>(null)
+  const [sipStatus, setSipStatus] = useState<{ installed: boolean; version?: string | null } | null>(null)
+  const [sipQuery, setSipQuery] = useState('')
+  const [sipProviders, setSipProviders] = useState('urlscan,crtsh,hackertarget,certspotter')
+  const [sipShodanKey, setSipShodanKey] = useState('')
+  const [sipFofaKey, setSipFofaKey] = useState('')
+  const [sipAuth, setSipAuth] = useState(false)
   const [bhDomain, setBhDomain] = useState('')
   const [bhNs, setBhNs] = useState('')
   const [bhUser, setBhUser] = useState('')
@@ -64,11 +70,12 @@ export function RedTeamPage({
   const loadReconSurface = async () => {
     if (!selectedProjectId) return
     try {
-      const [g, uv, proj, bhs] = await Promise.all([
+      const [g, uv, proj, bhs, sips] = await Promise.all([
         api.getAssetGraph(selectedProjectId),
         api.listAssets({ project_id: selectedProjectId, verification_status: 'unverified' }),
         api.getProject(selectedProjectId),
         api.getBloodHoundStatus().catch(() => null),
+        api.getSurfaceIpStatus().catch(() => null),
       ])
       setGraph(g)
       setUnverified(uv)
@@ -79,6 +86,7 @@ export function RedTeamPage({
         setRunB(rList[0].id)
       }
       setBhStatus(bhs)
+      setSipStatus(sips)
     } catch {
       // ignore
     }
@@ -374,6 +382,53 @@ export function RedTeamPage({
       )}
 
       {selectedProjectId && <AssetGraph nodes={graph.nodes} edges={graph.edges} />}
+
+      {/* Passive Surface IP Inventory OSINT Collector */}
+      <div className="bg-[#0A0A0A] border border-zinc-800/90 rounded-lg p-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-sm text-zinc-100">
+            <Network className="w-4 h-4 text-emerald-400" /> Surface IP Inventory (Passive OSINT Collector)
+          </div>
+          <span className="text-[11px] text-zinc-400">
+            surface-ip-inventory: {sipStatus?.installed ? `Installed (${sipStatus.version || 'ready'})` : 'Not Installed'}
+          </span>
+        </div>
+        <p className="text-zinc-400">
+          Collects, deduplicates, and scope-filters IPv4/IPv6 assets via official APIs (free keyless: <span className="font-mono text-zinc-300">urlscan, crtsh, hackertarget, certspotter</span>; optional API keys: <span className="font-mono text-zinc-300">shodan, fofa, censys, zoomeye</span>). API keys are passed ephemerally and never stored or logged.
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          <input value={sipQuery} onChange={(e) => setSipQuery(e.target.value)} placeholder="Domain or provider query (e.g. example.com)" className="p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100" />
+          <input value={sipProviders} onChange={(e) => setSipProviders(e.target.value)} placeholder="Providers (comma-separated)" className="p-2 rounded bg-[#050505] border border-zinc-800 font-mono text-zinc-100" />
+          <input type="password" value={sipShodanKey} onChange={(e) => setSipShodanKey(e.target.value)} placeholder="Optional SHODAN_API_KEY (ephemeral)" className="p-2 rounded bg-[#050505] border border-zinc-800 text-zinc-100" />
+          <input type="password" value={sipFofaKey} onChange={(e) => setSipFofaKey(e.target.value)} placeholder="Optional FOFA_KEY (ephemeral)" className="p-2 rounded bg-[#050505] border border-zinc-800 text-zinc-100" />
+        </div>
+        <label className="flex items-center gap-2 text-amber-300">
+          <input type="checkbox" checked={sipAuth} onChange={(e) => setSipAuth(e.target.checked)} />
+          Confirm authorization to query passive OSINT APIs for this project
+        </label>
+        <button
+          disabled={!selectedProjectId || !sipQuery.trim() || !sipAuth}
+          onClick={async () => {
+            setErr('')
+            try {
+              await api.launchSurfaceIpInventory({
+                project_id: selectedProjectId,
+                query: sipQuery.trim(),
+                providers: sipProviders.split(',').map((s) => s.trim()).filter(Boolean),
+                explicit_authorization: sipAuth,
+                shodan_api_key: sipShodanKey,
+                fofa_key: sipFofaKey,
+              })
+              onLaunched()
+            } catch (e) {
+              setErr((e as Error).message)
+            }
+          }}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-black font-semibold"
+        >
+          <Play className="w-3.5 h-3.5" /> Run Surface IP Inventory
+        </button>
+      </div>
 
       {/* Optional BloodHound & bloodhound-python AD Reconnaissance */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">

@@ -15,14 +15,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /app/requirements.txt && \
+    python3 -m venv /opt/surface-ip-venv && \
+    /opt/surface-ip-venv/bin/pip install --no-cache-dir --upgrade pip git+https://github.com/VictorAzariah/surface-ip-inventory.git && \
+    ln -sf /opt/surface-ip-venv/bin/surface-ip-inventory /usr/local/bin/surface-ip-inventory && \
+    mkdir -p /opt/flawhawk-intel && \
+    curl -fsSL "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv" -o /opt/flawhawk-intel/files_exploits.csv
 
 COPY backend /app/backend
 COPY flawhawk /app/flawhawk
 COPY wordlists /app/wordlists
 COPY flawhawk.py setup.py MANIFEST.in pyproject.toml /app/
 
-RUN mkdir -p /data/task_logs /data/evidence /data/screenshots /data/reports /data/backups
+RUN chmod +x /app/backend/scripts/searchsploit_meta.py && \
+    ln -sf /app/backend/scripts/searchsploit_meta.py /usr/local/bin/searchsploit && \
+    mkdir -p /data/task_logs /data/evidence /data/screenshots /data/reports /data/backups
 
 EXPOSE 8742
 

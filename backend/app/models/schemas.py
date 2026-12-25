@@ -146,6 +146,7 @@ class Mode3ScanRequest(BaseModel):
     run_zap_baseline: bool = False
     run_js_analysis: bool = True
     run_param_mining: bool = False
+    run_passive_archive: bool = True
     run_sqli_check: bool = False
     sqli_engine: Literal["auto", "sqlmap", "ghauri"] = "auto"
     risk_level: RiskLevel = "medium"
@@ -393,6 +394,23 @@ class ParamMiningRequest(BaseModel):
     use_arjun: bool = True
     rate_limit_rps: float = Field(default=3.0, ge=0.5, le=10.0)
     custom_tool_args: Dict[str, str] = Field(default_factory=dict)
+
+
+class SurfaceIpInventoryRequest(BaseModel):
+    project_id: str
+    query: str
+    providers: List[str] = Field(default_factory=lambda: ["urlscan", "crtsh", "hackertarget", "certspotter"])
+    scope_domains: List[str] = Field(default_factory=list)
+    scope_cidrs: List[str] = Field(default_factory=list)
+    max_results: int = Field(default=100, ge=10, le=500)
+    explicit_authorization: bool = False
+    shodan_api_key: str = ""
+    fofa_key: str = ""
+    fofa_email: str = ""
+    censys_api_token: str = ""
+    censys_api_id: str = ""
+    censys_api_secret: str = ""
+    zoomeye_api_key: str = ""
 
 
 class FindingUpdate(BaseModel):

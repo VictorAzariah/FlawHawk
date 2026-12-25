@@ -281,7 +281,16 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
         ad = WapitiAdapter()
         if not ad.is_available():
             return {"installed": False, "findings": []}
-        res, wf = asyncio.run(ad.scan_target(None, target, approve_intrusive=False, extra_args=kw.get("extra_args")))
+        res, wf = asyncio.run(
+            ad.scan_target(
+                None,
+                target,
+                modules=kw.get("modules"),
+                approve_intrusive=bool(kw.get("approve_intrusive", False)),
+                risk_level=str(kw.get("risk_level", "medium")),
+                extra_args=kw.get("extra_args"),
+            )
+        )
         return {
             "installed": True,
             "exit_code": res.exit_code,
@@ -364,21 +373,6 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
             return {"installed": False, "records": []}
         res, recs = asyncio.run(run_dnsx_records(None, b, target))
         return {"installed": True, "exit_code": res.exit_code, "tool_version": res.tool_version, "command_str": res.command_str, "records": recs}
-
-    if tool_name == "arjun":
-        from app.adapters.additional_tools import _find, run_arjun_discovery
-
-        b = _find(["arjun"])
-        if not b:
-            return {"installed": False, "parameters": []}
-        out = asyncio.run(run_arjun_discovery(None, b, target, rate_limit_rps=float(kw.get("rate_limit_rps", 2.0))))
-        ex = out.get("execution")
-        return {
-            "installed": True,
-            "parameters": out.get("parameters") or [],
-            "command_str": ex.command_str if ex else "",
-            "exit_code": ex.exit_code if ex else 0,
-        }
 
     if tool_name == "sqlmap":
         from app.adapters.sqli_adapter import SQLiAssessmentAdapter
