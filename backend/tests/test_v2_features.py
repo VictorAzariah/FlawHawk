@@ -158,6 +158,7 @@ def test_risk_profiles_produce_distinct_commands_and_guard_high():
 
     assert "-tags" in cmd_low  # Only LOW uses safe tags & strict rate limit
     assert "-tags" not in cmd_med  # MEDIUM & HIGH run default `nuclei -u` non-DoS templates
+    assert "-rl" not in cmd_med  # MEDIUM omits -rl cap
     assert "-etags" in cmd_med and "dos" in cmd_med[cmd_med.index("-etags") + 1]
     assert int(cmd_high[cmd_high.index("-rl") + 1]) > int(cmd_low[cmd_low.index("-rl") + 1])
 

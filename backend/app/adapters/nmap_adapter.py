@@ -19,13 +19,14 @@ from app.adapters.base import ExecutionResult, UnsafeArgumentError, probe_versio
 from app.config import DEFAULT_UDP_PORTS, find_executable
 from app.core.task_engine import TaskContext
 
+DEFAULT_NMAP_MIN_RATE = 140
+
 FORBIDDEN_NMAP_TOKENS = (
     "brute",
     "exploit",
     "dos",
     "intrusive",
     "fuzzer",
-    "--min-rate",
     "--script=all",
 )
 
@@ -155,8 +156,8 @@ def build_tcp_profile_command(
         "-Pn",
         "-n",
         prof.nmap_timing,
-        "--max-rate",
-        str(safe_rate),
+        "--min-rate",
+        str(DEFAULT_NMAP_MIN_RATE),
         "--max-retries",
         str(safe_retries),
         "--stats-every",
@@ -192,8 +193,8 @@ def build_tcp_full_command(
             "-Pn",
             "-n",
             "-T2",
-            "--max-rate",
-            str(safe_rate),
+            "--min-rate",
+            str(DEFAULT_NMAP_MIN_RATE),
             "--max-retries",
             str(safe_retries),
             "-oX",
@@ -221,8 +222,8 @@ def build_udp_important_command(
         "-Pn",
         "-n",
         "-T2",
-        "--max-rate",
-        str(safe_rate),
+        "--min-rate",
+        str(DEFAULT_NMAP_MIN_RATE),
         "--max-retries",
         "1",
         "--stats-every",
@@ -269,8 +270,8 @@ def build_service_enum_command(
         "-Pn",
         "-n",
         prof.nmap_timing,
-        "--max-rate",
-        str(safe_rate),
+        "--min-rate",
+        str(DEFAULT_NMAP_MIN_RATE),
         "--max-retries",
         "2",
         "--stats-every",

@@ -468,7 +468,7 @@ export interface RiskPlanSummary {
   nuclei_mode: string
   nuclei_tags: string[]
   nuclei_exclude_tags: string[]
-  nuclei_rate_limit: number
+  nuclei_rate_limit: number | null
   max_target_concurrency: number
   requires_explicit_confirmation: boolean
   tools_activated: string[]

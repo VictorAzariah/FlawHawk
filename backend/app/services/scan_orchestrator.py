@@ -1038,7 +1038,7 @@ class ScanOrchestrator:
                 t0 = time.monotonic()
                 try:
                     extra_nuclei = split_safe_custom_args(str((custom_tool_args or {}).get("nuclei") or ""))
-                    res, n_findings = await nuclei.scan_target(ctx, url, rate_limit_rps=float(prof.nuclei_rate_limit), risk_level=risk_level, extra_args=extra_nuclei or None)
+                    res, n_findings = await nuclei.scan_target(ctx, url, rate_limit_rps=(float(prof.nuclei_rate_limit) if prof.nuclei_rate_limit is not None else None), risk_level=risk_level, extra_args=extra_nuclei or None)
                     self.db.record_tool_execution("nuclei", status="completed" if res.exit_code == 0 else "failed", error=res.stderr[:200], duration_sec=time.monotonic() - t0)
                     self._record_evidence(
                         project_id=project_id, task_id=ctx.task_id, artifact_type="nuclei_jsonl",
@@ -1116,7 +1116,7 @@ class ScanOrchestrator:
                             ctx,
                             celery_web_exec_tool,
                             args=("nuclei", url),
-                            kwargs={"kwargs": {"rate_limit_rps": float(prof.nuclei_rate_limit), "risk_level": risk_level, "extra_args": extra_nuclei or None}},
+                            kwargs={"kwargs": {"rate_limit_rps": (float(prof.nuclei_rate_limit) if prof.nuclei_rate_limit is not None else None), "risk_level": risk_level, "extra_args": extra_nuclei or None}},
                             queue="web",
                             tool_label="nuclei",
                             project_id=project_id,
@@ -4056,7 +4056,7 @@ class ScanOrchestrator:
                     ctx.update(phase=f"api_nuclei_{prof.nuclei_mode}", tool="nuclei")
                     try:
                         extra_nuclei = split_safe_custom_args(str((req.custom_tool_args or {}).get("nuclei") or ""))
-                        res, n_findings = await nuclei.scan_target(ctx, req.target_url, rate_limit_rps=float(prof.nuclei_rate_limit), risk_level=req.risk_level, extra_args=extra_nuclei or None)
+                        res, n_findings = await nuclei.scan_target(ctx, req.target_url, rate_limit_rps=(float(prof.nuclei_rate_limit) if prof.nuclei_rate_limit is not None else None), risk_level=req.risk_level, extra_args=extra_nuclei or None)
                         for nf in n_findings:
                             self.findings.upsert_finding(
                                 project_id=req.project_id,

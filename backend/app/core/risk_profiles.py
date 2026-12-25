@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Literal
+from typing import Any, Dict, List, Literal, Optional
 
 RiskLevel = Literal["low", "medium", "high"]
 _CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
@@ -51,7 +51,7 @@ class RiskExecutionProfile:
     nuclei_mode: str  # "safe_tags" | "default_target_safe_filtered" | "intensive_non_dos"
     nuclei_tags: List[str]
     nuclei_exclude_tags: List[str]
-    nuclei_rate_limit: int
+    nuclei_rate_limit: Optional[int]
     nuclei_concurrency: int
     enable_js_deep_scan: bool
     enable_param_analysis: bool
@@ -93,16 +93,16 @@ RISK_PROFILES: Dict[RiskLevel, RiskExecutionProfile] = {
     "medium": RiskExecutionProfile(
         level="medium",
         label="MEDIUM — Comprehensive Assessment",
-        description="Standard authorized VAPT depth: equivalent of `nuclei -u <target>` (excluding DoS/exploit/brute), Nmap safe+vuln NSE, SQLi non-destructive checks, JS/API audit.",
-        operational_impact="Moderate (bounded 3 req/s; executes standard non-DoS Nuclei templates and safe Nmap vuln NSE scripts)",
-        nmap_rate_pps=25.0,
+        description="Standard authorized VAPT depth: equivalent of `nuclei -u <target>` with no `-rl` cap (excluding DoS/exploit/brute/fuzz), Nmap `--min-rate 140` safe+vuln NSE, SQLi non-destructive checks, JS/API audit.",
+        operational_impact="Moderate (no forced `-rl` cap on Nuclei; Nmap `--min-rate 140`; executes standard non-DoS Nuclei templates and safe Nmap vuln NSE scripts)",
+        nmap_rate_pps=140.0,
         nmap_timing="-T3",
         nmap_service_scripts="(default or safe or vuln) and not (dos or exploit or brute)",
         nmap_top_ports=1000,
         nuclei_mode="default_target_safe_filtered",
         nuclei_tags=[],  # Empty tag list = full default Nuclei run (`nuclei -u target -etags ...`)
         nuclei_exclude_tags=["dos", "exploit", "bruteforce", "brute-force", "fuzz"],
-        nuclei_rate_limit=10,
+        nuclei_rate_limit=None,  # No -rl flag on MEDIUM; uses Nuclei's built-in default
         nuclei_concurrency=6,
         enable_js_deep_scan=True,
         enable_param_analysis=True,

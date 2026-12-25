@@ -58,7 +58,7 @@ async def api_prescan_checklist(request: Request) -> Dict[str, Any]:
             "available": by_name["nmap"]["installed"],
             "installed_version": by_name["nmap"]["version"] or "Not installed",
             "latest_known_version": by_name["nmap"]["latest_known_version"],
-            "expected_impact": "Low (conservative --max-rate 10 pps)",
+            "expected_impact": "Low-Moderate (--min-rate 140 pps)",
             "execution_mode": "Active (Safe)",
             "default_enabled": True,
             "requires_separate_approval": False,

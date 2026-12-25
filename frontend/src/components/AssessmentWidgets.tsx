@@ -220,7 +220,7 @@ export function RiskSelectorPanel({
           <div className="flex flex-wrap gap-3 text-zinc-400">
             <span><strong>Impact:</strong> {plan.operational_impact}</span>
             <span><strong>Nmap:</strong> {plan.nmap_timing} @ {plan.nmap_rate_pps} pps</span>
-            <span><strong>Nuclei:</strong> {plan.nuclei_mode} ({plan.nuclei_rate_limit} req/s, excluded: {plan.nuclei_exclude_tags.join(', ')})</span>
+            <span><strong>Nuclei:</strong> {plan.nuclei_mode} ({plan.nuclei_rate_limit ? `${plan.nuclei_rate_limit} req/s` : 'default (no -rl)'}, excluded: {plan.nuclei_exclude_tags.join(', ')})</span>
           </div>
           <div className="flex flex-wrap gap-1.5 pt-0.5">
             {plan.tools_activated.map((t) => (

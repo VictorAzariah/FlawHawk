@@ -24,16 +24,17 @@ def test_nmap_command_builders_and_xml_parser():
     tcp_cmd = build_tcp_full_command("nmap", ["127.0.0.1"], rate_pps=10.0, use_syn=False)
     assert "-p-" in tcp_cmd
     assert "-sT" in tcp_cmd
-    assert "--max-rate" in tcp_cmd and "10" in tcp_cmd
-    assert "--min-rate" not in tcp_cmd
+    assert "--min-rate" in tcp_cmd and "140" in tcp_cmd
+    assert "--max-rate" not in tcp_cmd
 
     udp_cmd = build_udp_important_command("nmap", ["127.0.0.1"], udp_ports=[53, 161])
     assert "-sU" in udp_cmd and "53,161" in udp_cmd
+    assert "--min-rate" in udp_cmd and "140" in udp_cmd and "--max-rate" not in udp_cmd
 
     svc_cmd = build_service_enum_command("nmap", "127.0.0.1", [80, 443])
     assert "-sV" in svc_cmd and "-sC" in svc_cmd
     assert "(default or safe or vuln) and not (dos or exploit or brute)" in " ".join(svc_cmd)
-    assert "-T3" in svc_cmd and "--max-rate" in svc_cmd and "25" in svc_cmd
+    assert "-T3" in svc_cmd and "--min-rate" in svc_cmd and "140" in svc_cmd and "--max-rate" not in svc_cmd
 
     svc_low = build_service_enum_command("nmap", "127.0.0.1", [80, 443], risk_level="low")
     assert "(default or safe or vuln) and not (dos or exploit or brute)" in " ".join(svc_low)
@@ -98,7 +99,7 @@ def test_nuclei_safe_tags_and_jsonl_parser():
     assert "-tags" not in cmd_default
     assert "-etags" in cmd_default
     assert "dos,exploit,bruteforce,brute-force,fuzz" in cmd_default
-    assert "-rl" in cmd_default and "10" in cmd_default
+    assert "-rl" not in cmd_default
 
     cmd_low = build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080", risk_level="low")
     assert "-tags" in cmd_low

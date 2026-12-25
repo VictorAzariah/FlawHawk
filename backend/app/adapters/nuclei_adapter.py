@@ -86,16 +86,17 @@ def build_safe_nuclei_command(
         if t in ALWAYS_FORBIDDEN_NUCLEI_TAGS or (prof.level == "low" and t in FORBIDDEN_NUCLEI_TAGS):
             raise UnsafeArgumentError(f"Disallowed Nuclei tag requested: {t}")
 
-    safe_rps = max(1, min(int(round(rate_limit_rps if rate_limit_rps is not None else prof.nuclei_rate_limit)), 15))
+    eff_rps = rate_limit_rps if rate_limit_rps is not None else prof.nuclei_rate_limit
     safe_conc = max(1, min(int(concurrency if concurrency is not None else prof.nuclei_concurrency), 8))
 
     cmd = [nuclei_bin, "-u", target_url]
     if chosen_tags:
         cmd.extend(["-tags", ",".join(chosen_tags)])
     cmd.extend(["-etags", ",".join(prof.nuclei_exclude_tags)])
+    if eff_rps is not None:
+        safe_rps = max(1, min(int(round(eff_rps)), 15) if prof.level == "low" else int(round(eff_rps)))
+        cmd.extend(["-rl", str(safe_rps)])
     cmd.extend([
-        "-rl",
-        str(safe_rps),
         "-c",
         str(safe_conc),
         "-timeout",
