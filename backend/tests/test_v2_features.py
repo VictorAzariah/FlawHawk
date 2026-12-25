@@ -156,8 +156,8 @@ def test_risk_profiles_produce_distinct_commands_and_guard_high():
     cmd_med = build_safe_nuclei_command("nuclei", "http://127.0.0.1", risk_level="medium")
     cmd_high = build_safe_nuclei_command("nuclei", "http://127.0.0.1", risk_level="high")
 
-    assert "-tags" in cmd_low
-    assert "-tags" not in cmd_med  # MEDIUM uses default `nuclei -u` safe-filtered templates
+    assert "-tags" not in cmd_low
+    assert "-tags" not in cmd_med  # All risk profiles run default `nuclei -u` non-DoS templates
     assert "-etags" in cmd_med and "dos" in cmd_med[cmd_med.index("-etags") + 1]
     assert int(cmd_high[cmd_high.index("-rl") + 1]) > int(cmd_low[cmd_low.index("-rl") + 1])
 

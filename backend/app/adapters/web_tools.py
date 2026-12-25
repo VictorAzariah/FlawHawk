@@ -65,10 +65,10 @@ TOOL_COMMAND_PRESETS: Dict[str, List[Dict[str, Any]]] = {
         {"id": "aggressive", "label": "Aggressive (All 65535 Ports, Safe Vuln NSE)", "description": "Full -p- port sweep with safe vuln NSE checks excluding brute/dos/exploit (-T3)", "options": {"profile": "all_ports", "rate_limit_rps": 25}, "extra_args": ["-sV", "--script", "(default or safe or vuln) and not (dos or exploit or brute)"]},
     ],
     "nuclei": [
-        {"id": "light", "label": "Light (Safe Config/Exposure)", "description": "1 req/s misconfig, exposure, ssl, tls, tech tags only", "options": {"risk_level": "low", "rate_limit_rps": 1}, "extra_args": []},
-        {"id": "normal", "label": "Normal (Standard Non-DoS)", "description": "Standard `nuclei -u` profile excluding DoS/exploit/brute", "options": {"risk_level": "medium", "rate_limit_rps": 3}, "extra_args": []},
-        {"id": "aggressive", "label": "Aggressive (Full Safe Coverage)", "description": "5 req/s comprehensive templates (excluding dos, exploit, brute)", "options": {"risk_level": "high", "rate_limit_rps": 5}, "extra_args": ["-stats"]},
-        {"id": "cve_lookup", "label": "Specific CVE Check (-id)", "description": "Test a specific CVE template (`-id CVE-YYYY-NNNN`)", "options": {"risk_level": "medium", "rate_limit_rps": 3}, "extra_args": ["-id", "CVE-2024-6387"]},
+        {"id": "light", "label": "Light (Default Templates @ 3 rps)", "description": "Default `nuclei -u` vulnerability templates (excludes dos/exploit/brute/fuzz) at 3 req/s", "options": {"risk_level": "low", "rate_limit_rps": 3}, "extra_args": []},
+        {"id": "normal", "label": "Normal (Default Templates @ 10 rps)", "description": "Default `nuclei -u` vulnerability templates (excludes dos/exploit/brute/fuzz) at 10 req/s", "options": {"risk_level": "medium", "rate_limit_rps": 10}, "extra_args": []},
+        {"id": "aggressive", "label": "Aggressive (Default Templates @ 15 rps)", "description": "Default `nuclei -u` vulnerability templates (excludes dos/exploit/brute) at 15 req/s", "options": {"risk_level": "high", "rate_limit_rps": 15}, "extra_args": ["-stats"]},
+        {"id": "cve_lookup", "label": "Specific CVE Check (-id)", "description": "Test a specific CVE template (`-id CVE-YYYY-NNNN`)", "options": {"risk_level": "medium", "rate_limit_rps": 5}, "extra_args": ["-id", "CVE-2024-6387"]},
     ],
     "pathplunderer": [
         {"id": "light", "label": "Light (common.txt @ 2 rps)", "description": "Rate-limited common.txt discovery without recursion", "options": {"rate_limit_rps": 2, "threads": 1}, "extra_args": []},

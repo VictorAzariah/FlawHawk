@@ -217,12 +217,14 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
         ad = NucleiAdapter()
         if not ad.is_available():
             return {"installed": False, "findings": []}
+        raw_rl = kw.get("rate_limit_rps")
         res, nf = asyncio.run(
             ad.scan_target(
                 None,
                 target,
-                rate_limit_rps=float(kw.get("rate_limit_rps", 1.0)),
+                rate_limit_rps=float(raw_rl) if raw_rl is not None else None,
                 risk_level=str(kw.get("risk_level", "medium")),
+                timeout_sec=float(kw.get("timeout_sec", 900.0)),
                 extra_args=kw.get("extra_args"),
             )
         )

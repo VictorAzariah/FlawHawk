@@ -77,10 +77,8 @@ def build_safe_nuclei_command(
     extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     """
-    Construct risk-aware Nuclei invocation:
-    - LOW: safe tags only (`misconfig,exposure,ssl,tls,tech`), conservative 1 req/s
-    - MEDIUM: full standard target scan (`nuclei -u <target>`) excluding `dos,exploit,bruteforce,fuzz`
-    - HIGH: intensive non-DoS coverage excluding `dos,exploit,bruteforce`
+    Construct Nuclei invocation running default vulnerability templates by default across all risk levels
+    while always excluding `dos,exploit,bruteforce,brute-force` (and `fuzz` on low/medium).
     """
     prof = get_risk_profile(risk_level)
     chosen_tags = [t.strip().lower() for t in (tags if tags is not None else prof.nuclei_tags) if t.strip()]
@@ -210,7 +208,7 @@ class NucleiAdapter:
         *,
         rate_limit_rps: Optional[float] = None,
         risk_level: str = "medium",
-        timeout_sec: float = 300.0,
+        timeout_sec: float = 900.0,
         extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[NucleiFindingRecord]]:
         if not self.binary:

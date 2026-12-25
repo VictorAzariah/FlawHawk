@@ -948,9 +948,9 @@ class ScanOrchestrator:
                         rem_n = await asyncio.to_thread(
                             lambda: celery_web_exec_tool.apply_async(
                                 args=("nuclei", url),
-                                kwargs={"kwargs": {"rate_limit_rps": float(prof.nuclei_rate_limit), "risk_level": risk_level, "extra_args": extra_nuclei or None}},
+                                kwargs={"kwargs": {"rate_limit_rps": float(prof.nuclei_rate_limit), "risk_level": risk_level, "timeout_sec": 900.0, "extra_args": extra_nuclei or None}},
                                 queue="web",
-                            ).get(timeout=240)
+                            ).get(timeout=930)
                         )
                         if rem_n.get("installed"):
                             n_findings = [NucleiFindingRecord(**item) for item in (rem_n.get("findings") or [])]

@@ -228,7 +228,7 @@ export function RedTeamPage({
                 )}
                 {rtWebAudit && (
                   <div className="md:col-span-2 flex flex-wrap gap-3 text-zinc-300">
-                    <label className="flex items-center gap-1.5"><input type="checkbox" checked={rtNuclei} onChange={(e) => setRtNuclei(e.target.checked)} className="accent-violet-500" /> Safe Nuclei</label>
+                    <label className="flex items-center gap-1.5"><input type="checkbox" checked={rtNuclei} onChange={(e) => setRtNuclei(e.target.checked)} className="accent-violet-500" /> Nuclei (Default Non-DoS)</label>
                     <label className="flex items-center gap-1.5"><input type="checkbox" checked={rtDirDiscovery} onChange={(e) => setRtDirDiscovery(e.target.checked)} className="accent-violet-500" /> Dir Discovery</label>
                     <label className="flex items-center gap-1.5"><input type="checkbox" checked={rtKatana} onChange={(e) => setRtKatana(e.target.checked)} className="accent-violet-500" /> Katana Crawl</label>
                   </div>
