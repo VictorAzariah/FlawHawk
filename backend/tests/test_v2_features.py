@@ -388,6 +388,32 @@ def test_version_intel_backport_and_cache(tmp_path):
         )
     )
     assert apache_cached["from_cache"] is True
+    assert any(r.get("id") == "50383" for r in apache["exploit_refs"])
+    assert any("exploit-db.com/exploits/50383" in s for s in apache["sources"])
+
+    # Banner extraction & Exploit-DB CSV metadata parser
+    from app.services.version_intel import _parse_exploitdb_csv_matches, extract_product_version_candidates
+
+    assert ("Apache", "2.4.49", "Apache/2.4.49 (Unix)") in extract_product_version_candidates("Apache/2.4.49 (Unix)")
+    assert any(p.lower() == "apache" and v == "2.4.49" for p, v, _ in extract_product_version_candidates("Apache[2.4.49] PHP[8.1.2]"))
+    assert any(p.lower() == "nginx" and v == "1.20.0" for p, v, _ in extract_product_version_candidates("nginx:1.20.0"))
+    assert any(p.lower() == "openssh" and "8.9" in v for p, v, _ in extract_product_version_candidates("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6"))
+    assert any(p.lower() == "vsftpd" and v == "2.3.4" for p, v, _ in extract_product_version_candidates("220 (vsFTPd 2.3.4)"))
+
+    sample_csv = (
+        "id,file,description,date_published,author,type,platform,port,codes\n"
+        "50383,exploits/linux/webapps/50383.py,Apache HTTP Server 2.4.49 - Path Traversal,2021-10-08,anon,webapps,linux,80,CVE-2021-41773\n"
+        "99999,exploits/unix/remote/99999.py,ExampleApp 1.2.3 - Auth Bypass,2024-01-01,anon,remote,unix,8080,CVE-2024-0001\n"
+    )
+    edb_hits = _parse_exploitdb_csv_matches(sample_csv, product="ExampleApp", version="1.2.3")
+    assert len(edb_hits) == 1
+    assert edb_hits[0]["url"] == "https://www.exploit-db.com/exploits/99999"
+    assert "file" not in edb_hits[0]  # metadata/URL only, never exploit file path/content
+
+    # lookup_cve offline returns stub + NVD reference without crashing
+    c_enr = asyncio.run(intel.lookup_cve("CVE-2021-41773", allow_network=False))
+    assert c_enr["cve"] == "CVE-2021-41773"
+    assert any("nvd.nist.gov/vuln/detail/CVE-2021-41773" in s for s in c_enr["sources"])
 
 
 def test_burp_history_and_local_ai_only_privacy_mode(tmp_path):

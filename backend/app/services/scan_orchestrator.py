@@ -66,7 +66,7 @@ from app.services.import_parsers import parse_imported_scan
 from app.services.js_analyzer import analyze_target_js_assets
 from app.services.network_assessor import NetworkAssessor, check_dns_zone_transfer
 from app.services.validators import validate_ip_list, validate_port_records, validate_url_list
-from app.services.version_intel import VersionIntelService
+from app.services.version_intel import VersionIntelService, extract_product_version_candidates
 from app.services.web_assessor import WebAssessor
 
 
@@ -275,6 +275,136 @@ class ScanOrchestrator:
                 ctx.log(f"Specific CVE check on {tgt} warning: {exc}", level="WARN")
         return created
 
+    def _emit_version_disclosure(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        asset: str,
+        label: str,
+        banner_value: str,
+        detection_tool: str,
+        affected_endpoint: str,
+        category: str = "network",
+        ip_address: str = "",
+        domain: str = "",
+        port: Optional[int] = None,
+        service: str = "",
+        is_web: bool = False,
+    ) -> None:
+        title_prefix = "Info Disclosure - Web Application Banner Exposed" if is_web else "Info Disclosure - Service Version Exposed"
+        self.findings.upsert_finding(
+            project_id=project_id,
+            asset=asset,
+            ip_address=ip_address,
+            domain=domain,
+            port=port,
+            service=service,
+            title=f"{title_prefix} ({label})",
+            description=f"The target exposes software/version banner metadata (`{banner_value[:240]}`), aiding reconnaissance and targeted vulnerability mapping.",
+            severity="informational",
+            confidence="high",
+            cwe="CWE-200",
+            evidence=f"Exposed banner ({detection_tool}): {banner_value[:300]}",
+            affected_endpoint=affected_endpoint,
+            detection_tool=detection_tool,
+            assessment_method="Passive Banner & Version Metadata Inspection",
+            evidence_source_type="version_disclosure",
+            reproduction_summary=f"Inspect service/HTTP banner on {affected_endpoint} using {detection_tool}.",
+            recommended_fix=(
+                "Suppress or genericize version headers (e.g., `ServerTokens Prod` / `ServerSignature Off` in Apache, `server_tokens off` in nginx, remove `X-Powered-By` / `X-AspNet-Version`, or hide runtime banners)."
+                if is_web
+                else "Restrict or obscure service version banners where supported (e.g., SSH DebianBanner no, SMTP smtpd_banner generic string, FTP ftpd_banner generic string) and keep software patched."
+            ),
+            assessment_run_id=run_id,
+            finding_category=category,
+        )
+
+    def _emit_version_intel_findings(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        asset: str,
+        intel: Dict[str, Any],
+        raw_banner: str,
+        affected_endpoint: str,
+        category: str = "network",
+        ip_address: str = "",
+        domain: str = "",
+        port: Optional[int] = None,
+        service: str = "",
+        title_prefix: str = "",
+    ) -> int:
+        created = 0
+        for cve_item in intel.get("cves") or []:
+            cvss_val = cve_item.get("cvss")
+            is_kev = bool(cve_item.get("kev"))
+            sev = "critical" if (is_kev and cvss_val and float(cvss_val) >= 9.0) else ("high" if (is_kev or (cvss_val and float(cvss_val) >= 7.0)) else "medium")
+            conf = cve_item.get("confidence", intel.get("confidence", "potentially_affected"))
+            caveat = f" ({cve_item['backport_caveat']})" if cve_item.get("backport_caveat") else ""
+            edb_list = cve_item.get("exploit_refs") or []
+            edb_ids = ", ".join(f"EDB-{r.get('id')}" for r in edb_list[:4] if r.get("id"))
+            edb_note = f" | Public Exploit Refs: {edb_ids}" if edb_ids else ""
+            kev_note = " | CISA KEV: YES" if is_kev else ""
+            epss_note = f" | EPSS: {cve_item['epss']:.4f}" if cve_item.get("epss") is not None else ""
+            prefix = f"{title_prefix} " if title_prefix else ""
+            self.findings.upsert_finding(
+                project_id=project_id,
+                asset=asset,
+                ip_address=ip_address,
+                domain=domain,
+                port=port,
+                service=service,
+                title=f"{cve_item['cve']}: {prefix}{intel['product']} {intel['version']} Version Intelligence Match",
+                description=f"{cve_item.get('summary', '')}{caveat}{kev_note}{epss_note}{edb_note}".strip(),
+                severity=sev,
+                confidence=conf,
+                cve=cve_item["cve"],
+                cvss=float(cvss_val) if cvss_val is not None else None,
+                evidence=f"Detected banner: {raw_banner[:220]} | CPE={intel.get('cpe') or 'n/a'} | Confidence={conf}{kev_note}{epss_note}{edb_note}{caveat}",
+                affected_endpoint=affected_endpoint,
+                detection_tool="flawhawk_version_intel",
+                assessment_method="CVE / CISA KEV / FIRST EPSS / Exploit-DB Metadata Correlation",
+                evidence_source_type="version_intel",
+                reproduction_summary=f"Verify exact distro/upstream package patch level for {intel['product']} {intel['version']} on {affected_endpoint}.",
+                recommended_fix=f"Upgrade {intel['product']} or verify vendor security backport for {cve_item['cve']}.",
+                references=cve_item.get("sources") or [],
+                assessment_run_id=run_id,
+                finding_category=category,
+            )
+            created += 1
+
+        # If Exploit-DB matched product+version directly without a CVE entry, record metadata reference finding
+        if not (intel.get("cves") or []) and (intel.get("exploit_refs") or []):
+            edb_list = intel["exploit_refs"][:5]
+            urls = [r["url"] for r in edb_list if r.get("url")]
+            summary_lines = "; ".join(f"EDB-{r.get('id')}: {r.get('title', '')[:80]}" for r in edb_list)
+            self.findings.upsert_finding(
+                project_id=project_id,
+                asset=asset,
+                ip_address=ip_address,
+                domain=domain,
+                port=port,
+                service=service,
+                title=f"Exploit-DB Reference Match: {intel['product']} {intel['version']}",
+                description=f"Public Exploit-DB metadata references match the exposed banner `{raw_banner[:200]}`. Verify applicability and backport status manually: {summary_lines}",
+                severity="medium",
+                confidence="potentially_affected",
+                evidence=f"Banner: {raw_banner[:220]} | Matches: {summary_lines}",
+                affected_endpoint=affected_endpoint,
+                detection_tool="flawhawk_version_intel",
+                assessment_method="Exploit-DB Metadata Index Lookup (References Only)",
+                evidence_source_type="version_intel",
+                reproduction_summary=f"Confirm exact software version and patch state of {intel['product']} {intel['version']} on {affected_endpoint}.",
+                recommended_fix=f"Review vendor advisories and upgrade {intel['product']} if vulnerable.",
+                references=urls,
+                assessment_run_id=run_id,
+                finding_category=category,
+            )
+            created += 1
+        return created
+
     async def _evaluate_nmap_ports_cve_intel(
         self,
         project_id: str,
@@ -284,43 +414,97 @@ class ScanOrchestrator:
     ) -> int:
         created = 0
         for p in ports_records:
-            if not (p.product or p.version or p.cpes):
+            if not (p.product or p.version or p.extrainfo or p.cpes):
                 continue
+            banner_str = " ".join(x for x in (p.product, p.version, p.extrainfo) if x).strip() or (p.cpes[0] if p.cpes else "")
+            label = f"{p.product or p.service_name} {p.version}".strip() or banner_str[:60]
+            self._emit_version_disclosure(
+                project_id=project_id,
+                run_id=run_id,
+                asset=target_ip,
+                label=label,
+                banner_value=banner_str,
+                detection_tool="nmap",
+                affected_endpoint=f"{target_ip}:{p.port}/{p.protocol}",
+                category="network",
+                ip_address=target_ip,
+                port=p.port,
+                service=p.service_name,
+                is_web=False,
+            )
+            created += 1
             intel = await self.version_intel.lookup_software(
                 product=p.product or p.service_name,
                 version=p.version,
                 extrainfo=p.extrainfo,
                 cpe=p.cpes[0] if p.cpes else "",
             )
-            for cve_item in intel.get("cves") or []:
-                cvss_val = cve_item.get("cvss")
-                sev = "high" if (cvss_val and float(cvss_val) >= 7.0) else "medium"
-                conf = cve_item.get("confidence", intel.get("confidence", "potentially_affected"))
-                caveat = f" ({cve_item['backport_caveat']})" if cve_item.get("backport_caveat") else ""
-                self.findings.upsert_finding(
+            created += self._emit_version_intel_findings(
+                project_id=project_id,
+                run_id=run_id,
+                asset=target_ip,
+                intel=intel,
+                raw_banner=banner_str,
+                affected_endpoint=f"{target_ip}:{p.port}/{p.protocol}",
+                category="network",
+                ip_address=target_ip,
+                port=p.port,
+                service=p.service_name,
+            )
+        return created
+
+    async def _evaluate_text_banners_and_intel(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        asset: str,
+        raw_text: str,
+        detection_tool: str,
+        affected_endpoint: str,
+        category: str = "network",
+        ip_address: str = "",
+        domain: str = "",
+        port: Optional[int] = None,
+        service: str = "",
+        is_web: bool = False,
+        enable_intel: bool = True,
+    ) -> int:
+        created = 0
+        cands = extract_product_version_candidates(raw_text)
+        for prod, ver, ctx_str in cands[:6]:
+            self._emit_version_disclosure(
+                project_id=project_id,
+                run_id=run_id,
+                asset=asset,
+                label=f"{prod} {ver}",
+                banner_value=ctx_str,
+                detection_tool=detection_tool,
+                affected_endpoint=affected_endpoint,
+                category=category,
+                ip_address=ip_address,
+                domain=domain,
+                port=port,
+                service=service,
+                is_web=is_web,
+            )
+            created += 1
+            if enable_intel:
+                intel = await self.version_intel.lookup_software(product=prod, version=ver, extrainfo=ctx_str)
+                created += self._emit_version_intel_findings(
                     project_id=project_id,
-                    asset=target_ip,
-                    ip_address=target_ip,
-                    port=p.port,
-                    service=p.service_name,
-                    title=f"{cve_item['cve']}: {intel['product']} {intel['version']} Version Intelligence Match",
-                    description=f"{cve_item.get('summary', '')}{caveat}".strip(),
-                    severity=sev,
-                    confidence=conf,
-                    cve=cve_item["cve"],
-                    cvss=float(cvss_val) if cvss_val is not None else None,
-                    evidence=f"Detected banner: {p.product} {p.version} {p.extrainfo} | CPE={intel.get('cpe') or 'n/a'} | Confidence={conf}{caveat}",
-                    affected_endpoint=f"{target_ip}:{p.port}/{p.protocol}",
-                    detection_tool="flawhawk_version_intel",
-                    assessment_method="Nmap Service/CPE Version Intelligence & Advisory Correlation",
-                    evidence_source_type="version_intel",
-                    reproduction_summary=f"Verify exact distro/upstream package patch level on port {p.port} ({p.product} {p.version}).",
-                    recommended_fix=f"Upgrade {intel['product']} or verify vendor security backport for {cve_item['cve']}.",
-                    references=cve_item.get("sources") or [],
-                    assessment_run_id=run_id,
-                    finding_category="network",
+                    run_id=run_id,
+                    asset=asset,
+                    intel=intel,
+                    raw_banner=ctx_str,
+                    affected_endpoint=affected_endpoint,
+                    category=category,
+                    ip_address=ip_address,
+                    domain=domain,
+                    port=port,
+                    service=service,
+                    title_prefix="Web Server" if is_web else "",
                 )
-                created += 1
         return created
 
     def _finish_run(self, project_id: str, run_id: str, status: str = "completed") -> None:
@@ -488,40 +672,73 @@ class ScanOrchestrator:
             )
             findings_created += 1
 
-        # Web Server Banner Version Intelligence
-        srv_hdr = str((web_res.get("headers") or {}).get("server") or "").strip()
-        if prof.enable_cve_version_lookup and "/" in srv_hdr:
-            prod_part, ver_part = srv_hdr.split("/", 1)
-            ver_token = ver_part.split(" ", 1)[0]
-            ext_part = ver_part.split(" ", 1)[1] if " " in ver_part else ""
-            w_intel = await self.version_intel.lookup_software(product=prod_part, version=ver_token, extrainfo=ext_part)
-            for ci in w_intel.get("cves") or []:
-                cvss_val = ci.get("cvss")
-                sev = "high" if (cvss_val and float(cvss_val) >= 7.0) else "medium"
-                self.findings.upsert_finding(
+        # Web Server & Application Banner Info Disclosure + Exploit-DB / KEV / EPSS / NVD Version Intelligence
+        web_headers = {str(k).lower(): str(v).strip() for k, v in (web_res.get("headers") or {}).items() if v}
+        banner_headers = (
+            "server",
+            "x-powered-by",
+            "x-aspnet-version",
+            "x-aspnetmvc-version",
+            "x-generator",
+            "x-runtime",
+            "x-version",
+            "via",
+            "x-drupal-cache",
+        )
+        for hdr_name in banner_headers:
+            hdr_val = web_headers.get(hdr_name, "").strip()
+            if not hdr_val:
+                continue
+            self._emit_version_disclosure(
+                project_id=project_id,
+                run_id=run_id,
+                asset=url,
+                label=f"{hdr_name}: {hdr_val[:60]}",
+                banner_value=f"{hdr_name}: {hdr_val}",
+                detection_tool="flawhawk_web_assessor",
+                affected_endpoint=url,
+                category="web",
+                ip_address=ip_address,
+                domain=domain,
+                port=port,
+                service="http/https",
+                is_web=True,
+            )
+            findings_created += 1
+            if prof.enable_cve_version_lookup:
+                findings_created += await self._evaluate_text_banners_and_intel(
                     project_id=project_id,
+                    run_id=run_id,
                     asset=url,
+                    raw_text=hdr_val,
+                    detection_tool="flawhawk_web_assessor",
+                    affected_endpoint=url,
+                    category="web",
                     ip_address=ip_address,
                     domain=domain,
                     port=port,
                     service="http/https",
-                    title=f"{ci['cve']}: Web Server {w_intel['product']} {w_intel['version']} Advisory",
-                    description=f"{ci.get('summary', '')} {ci.get('backport_caveat', '')}".strip(),
-                    severity=sev,
-                    confidence=ci.get("confidence", "potentially_affected"),
-                    cve=ci["cve"],
-                    cvss=float(cvss_val) if cvss_val is not None else None,
-                    evidence=f"Server header `{srv_hdr}` correlated with {ci['cve']}.",
-                    affected_endpoint=url,
-                    detection_tool="flawhawk_version_intel",
-                    evidence_source_type="version_intel",
-                    assessment_method="HTTP Server Banner CVE Version Intelligence",
-                    recommended_fix=f"Upgrade {w_intel['product']} or verify distributor patch backport status.",
-                    references=ci.get("sources") or [],
-                    finding_category="web",
-                    assessment_run_id=run_id,
+                    is_web=True,
+                    enable_intel=True,
                 )
-                findings_created += 1
+
+        # Also inspect httpx-discovered versioned tech banners
+        if httpx_tech:
+            findings_created += await self._evaluate_text_banners_and_intel(
+                project_id=project_id,
+                run_id=run_id,
+                asset=url,
+                raw_text=" ".join(httpx_tech),
+                detection_tool="httpx",
+                affected_endpoint=url,
+                category="web",
+                ip_address=ip_address,
+                domain=domain,
+                port=port,
+                service="http/https",
+                is_web=True,
+                enable_intel=prof.enable_cve_version_lookup,
+            )
 
         self.assets.upsert_asset(
             project_id=project_id,
@@ -575,6 +792,20 @@ class ScanOrchestrator:
                         executed_command=res.command_str, summary=f"Findings={len(n_findings)}, exit={res.exit_code}",
                     )
                     for nf in n_findings:
+                        n_refs = list(nf.reference or [])
+                        n_desc = nf.description or f"Nuclei safe template detection ({nf.template_id})"
+                        if nf.cve and prof.enable_cve_version_lookup:
+                            cve_enr = await self.version_intel.lookup_cve(nf.cve)
+                            n_refs = sorted(set(n_refs + list(cve_enr.get("sources") or [])))
+                            edb_l = cve_enr.get("exploit_refs") or []
+                            if edb_l:
+                                edb_ids = ", ".join(f"EDB-{r.get('id')}" for r in edb_l[:4] if r.get("id"))
+                                if edb_ids:
+                                    n_desc += f" | Exploit-DB Refs: {edb_ids}"
+                            if cve_enr.get("kev"):
+                                n_desc += " | CISA KEV: YES"
+                            if cve_enr.get("epss") is not None:
+                                n_desc += f" | EPSS: {cve_enr['epss']:.4f}"
                         self.findings.upsert_finding(
                             project_id=project_id,
                             asset=url,
@@ -583,21 +814,39 @@ class ScanOrchestrator:
                             port=port,
                             service="http/https",
                             title=nf.name,
-                            description=nf.description or f"Nuclei safe template detection ({nf.template_id})",
+                            description=n_desc,
                             severity=nf.severity,
                             confidence="medium",
                             cve=nf.cve,
                             cwe=nf.cwe,
-                            evidence=f"Template: {nf.template_id} | Matched: {nf.matched_at}",
+                            evidence=f"Template: {nf.template_id} | Matched: {nf.matched_at}" + (f" | Extracted: {', '.join(nf.extracted_results[:5])}" if nf.extracted_results else ""),
                             affected_endpoint=nf.matched_at or url,
                             detection_tool="nuclei",
                             tool_version=res.tool_version,
                             assessment_method=res.command_str,
                             recommended_fix="Review template exposure details and apply configuration hardening.",
-                            references=nf.reference,
+                            references=n_refs,
                             assessment_run_id=run_id,
                         )
                         findings_created += 1
+                        # Feed any Nuclei tech/version detections into banner disclosure + Exploit-DB/KEV/NVD intel
+                        n_blob = " ".join([nf.name] + list(nf.extracted_results or []))
+                        if nf.extracted_results or any(t in ("tech", "detect", "version", "fingerprint") for t in (nf.tags or [])):
+                            findings_created += await self._evaluate_text_banners_and_intel(
+                                project_id=project_id,
+                                run_id=run_id,
+                                asset=url,
+                                raw_text=n_blob,
+                                detection_tool="nuclei",
+                                affected_endpoint=nf.matched_at or url,
+                                category="web",
+                                ip_address=ip_address,
+                                domain=domain,
+                                port=port,
+                                service="http/https",
+                                is_web=True,
+                                enable_intel=prof.enable_cve_version_lookup,
+                            )
                 except Exception as exc:
                     self.db.record_tool_execution("nuclei", status="failed", error=str(exc), duration_sec=time.monotonic() - t0)
                     ctx.log(f"Nuclei stage encountered an error ({exc}); continuing remaining web pipeline stages.", level="WARN")
@@ -625,17 +874,39 @@ class ScanOrchestrator:
                                 executed_command=str(rem_n.get("command_str", "")), summary=f"Findings={len(n_findings)}, exit={rem_n.get('exit_code', 0)}",
                             )
                             for nf in n_findings:
+                                n_refs = list(nf.reference or [])
+                                n_desc = nf.description or f"Nuclei detection ({nf.template_id})"
+                                if nf.cve and prof.enable_cve_version_lookup:
+                                    cve_enr = await self.version_intel.lookup_cve(nf.cve)
+                                    n_refs = sorted(set(n_refs + list(cve_enr.get("sources") or [])))
+                                    edb_l = cve_enr.get("exploit_refs") or []
+                                    if edb_l:
+                                        edb_ids = ", ".join(f"EDB-{r.get('id')}" for r in edb_l[:4] if r.get("id"))
+                                        if edb_ids:
+                                            n_desc += f" | Exploit-DB Refs: {edb_ids}"
+                                    if cve_enr.get("kev"):
+                                        n_desc += " | CISA KEV: YES"
+                                    if cve_enr.get("epss") is not None:
+                                        n_desc += f" | EPSS: {cve_enr['epss']:.4f}"
                                 self.findings.upsert_finding(
                                     project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
-                                    service="http/https", title=nf.name, description=nf.description or f"Nuclei detection ({nf.template_id})",
+                                    service="http/https", title=nf.name, description=n_desc,
                                     severity=nf.severity, confidence="medium", cve=nf.cve, cwe=nf.cwe,
-                                    evidence=f"Template: {nf.template_id} | Matched: {nf.matched_at}",
+                                    evidence=f"Template: {nf.template_id} | Matched: {nf.matched_at}" + (f" | Extracted: {', '.join(nf.extracted_results[:5])}" if nf.extracted_results else ""),
                                     affected_endpoint=nf.matched_at or url, detection_tool="nuclei",
                                     tool_version=str(rem_n.get("tool_version", "")), assessment_method=str(rem_n.get("command_str", "")),
                                     recommended_fix="Review template exposure details and apply configuration hardening.",
-                                    references=nf.reference, assessment_run_id=run_id,
+                                    references=n_refs, assessment_run_id=run_id,
                                 )
                                 findings_created += 1
+                                n_blob = " ".join([nf.name] + list(nf.extracted_results or []))
+                                if nf.extracted_results or any(t in ("tech", "detect", "version", "fingerprint") for t in (nf.tags or [])):
+                                    findings_created += await self._evaluate_text_banners_and_intel(
+                                        project_id=project_id, run_id=run_id, asset=url, raw_text=n_blob,
+                                        detection_tool="nuclei", affected_endpoint=nf.matched_at or url,
+                                        category="web", ip_address=ip_address, domain=domain, port=port,
+                                        service="http/https", is_web=True, enable_intel=prof.enable_cve_version_lookup,
+                                    )
                     except Exception as exc:
                         ctx.log(f"worker-web Nuclei dispatch failed ({exc}); continuing remaining web pipeline stages.", level="WARN")
                 else:
@@ -808,6 +1079,13 @@ class ScanOrchestrator:
                     ww_res, ww_tech = await run_whatweb_fingerprint(ctx, ww_bin, url)
                     self.db.record_tool_execution("whatweb", status="completed" if ww_res.exit_code == 0 else "failed")
                     all_tech = sorted(set(all_tech + ww_tech))
+                    if ww_tech:
+                        findings_created += await self._evaluate_text_banners_and_intel(
+                            project_id=project_id, run_id=run_id, asset=url, raw_text=" ".join(ww_tech),
+                            detection_tool="whatweb", affected_endpoint=url, category="web",
+                            ip_address=ip_address, domain=domain, port=port, service="http/https",
+                            is_web=True, enable_intel=prof.enable_cve_version_lookup,
+                        )
                 except Exception:
                     pass
             elif REDIS_URL:
@@ -818,7 +1096,15 @@ class ScanOrchestrator:
                     )
                     if rem_ww.get("installed"):
                         self.db.record_tool_execution("whatweb", status="completed" if int(rem_ww.get("exit_code", 0)) == 0 else "failed")
-                        all_tech = sorted(set(all_tech + list(rem_ww.get("tech") or [])))
+                        rem_ww_tech = list(rem_ww.get("tech") or [])
+                        all_tech = sorted(set(all_tech + rem_ww_tech))
+                        if rem_ww_tech:
+                            findings_created += await self._evaluate_text_banners_and_intel(
+                                project_id=project_id, run_id=run_id, asset=url, raw_text=" ".join(rem_ww_tech),
+                                detection_tool="whatweb", affected_endpoint=url, category="web",
+                                ip_address=ip_address, domain=domain, port=port, service="http/https",
+                                is_web=True, enable_intel=prof.enable_cve_version_lookup,
+                            )
                 except Exception:
                     pass
 
@@ -1173,6 +1459,15 @@ class ScanOrchestrator:
                                     finding_category="network",
                                     assessment_run_id=run_id,
                                 )
+                                await self._evaluate_text_banners_and_intel(
+                                    project_id=req.project_id, run_id=run_id, asset=target_ip,
+                                    raw_text=f"{f.get('title', '')} {f.get('evidence', '')}",
+                                    detection_tool="flawhawk_network_assessor",
+                                    affected_endpoint=f"{target_ip}:{f.get('port', '')}",
+                                    category="network", ip_address=target_ip,
+                                    port=f.get("port"), service=f.get("service", ""),
+                                    is_web=False, enable_intel=True,
+                                )
 
                     web_results: List[Dict[str, Any]] = []
                     if req.run_web_discovery and discovered_tcp_ports:
@@ -1363,6 +1658,15 @@ class ScanOrchestrator:
                                     recommended_fix=f["recommended_fix"],
                                     finding_category="network",
                                     assessment_run_id=run_id,
+                                )
+                                await self._evaluate_text_banners_and_intel(
+                                    project_id=req.project_id, run_id=run_id, asset=target_ip,
+                                    raw_text=f"{f.get('title', '')} {f.get('evidence', '')}",
+                                    detection_tool="flawhawk_network_assessor",
+                                    affected_endpoint=f"{target_ip}:{f.get('port', '')}",
+                                    category="network", ip_address=target_ip,
+                                    port=f.get("port"), service=f.get("service", ""),
+                                    is_web=False, enable_intel=True,
                                 )
 
                     web_urls: List[str] = []
@@ -1575,6 +1879,15 @@ class ScanOrchestrator:
                             assessment_run_id=run_id,
                         )
                         total_f += 1
+                        total_f += await self._evaluate_text_banners_and_intel(
+                            project_id=req.project_id, run_id=run_id, asset=hr["target"],
+                            raw_text=f"{f.get('title', '')} {f.get('evidence', '')}",
+                            detection_tool="flawhawk_network_assessor",
+                            affected_endpoint=f"{hr['target']}:{f.get('port', '')}",
+                            category="network", ip_address=hr["target"],
+                            port=f.get("port"), service=f.get("service", ""),
+                            is_web=False, enable_intel=True,
+                        )
                 if req.specific_cve.strip():
                     cve_tgts: List[str] = []
                     for tgt in req.targets:
@@ -2960,6 +3273,15 @@ class ScanOrchestrator:
                                     recommended_fix=f["recommended_fix"],
                                     finding_category="network",
                                     assessment_run_id=run_id,
+                                )
+                                await self._evaluate_text_banners_and_intel(
+                                    project_id=req.project_id, run_id=run_id, asset=target_ip,
+                                    raw_text=f"{f.get('title', '')} {f.get('evidence', '')}",
+                                    detection_tool="flawhawk_network_assessor",
+                                    affected_endpoint=f"{target_ip}:{f.get('port', '')}",
+                                    category="network", ip_address=target_ip,
+                                    port=f.get("port"), service=f.get("service", ""),
+                                    is_web=False, enable_intel=True,
                                 )
 
                     web_urls: List[str] = []

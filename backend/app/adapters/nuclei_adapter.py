@@ -31,6 +31,7 @@ class NucleiFindingRecord:
     matcher_name: str = ""
     cve: str = ""
     cwe: str = ""
+    extracted_results: List[str] = field(default_factory=list)
 
 
 def find_nuclei(custom_path: Optional[str] = None) -> Optional[str]:
@@ -145,6 +146,7 @@ def parse_nuclei_jsonl(raw_output: str) -> List[NucleiFindingRecord]:
                 matcher_name=str(obj.get("matcher-name", "")),
                 cve=cve_str,
                 cwe=cwe_str,
+                extracted_results=[str(x) for x in (obj.get("extracted-results") or []) if x],
             )
         )
     return findings

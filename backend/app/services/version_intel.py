@@ -1,23 +1,54 @@
 """
-Nmap & Nuclei Version Intelligence Engine:
-- Extracts & normalizes vendor, product, version, and CPE strings
-- Queries NVD API v2 & OSV.dev + cached local CVE intelligence (`cve_intel_cache`)
-- Supports offline cache lookup
-- Accounts for distro backport suffixes (Debian, Ubuntu, RHEL/el8/el9, Alpine) to prevent naive version-only false positives
+Service & Web Banner Version Intelligence Engine (Metadata-Only):
+- Extracts & normalizes vendor, product, version, and CPE strings from Nmap, Nuclei, HTTP headers, WhatWeb, httpx & protocol banners
+- Correlates against legitimate public advisory & exploit-existence metadata platforms:
+  - Exploit-DB official metadata CSV (`files_exploits.csv` — metadata & URLs only; never downloads exploit source code)
+  - Optional local `searchsploit -j` metadata (when installed)
+  - CISA Known Exploited Vulnerabilities (KEV) Catalog
+  - NVD API v2.0 (`cpeName` and `keywordSearch`)
+  - FIRST EPSS (Exploit Prediction Scoring System) API
+- Caches feeds locally (24h TTL) + per-software results in `cve_intel_cache` for fast offline fallback
+- Accounts for distro backport suffixes (Debian, Ubuntu, RHEL/el8/el9, Alpine) to reduce version-only false positives
 - Assigns calibrated confidence levels: `confirmed` | `likely_affected` | `potentially_affected` | `not_enough_information`
 """
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from app.config import DATA_DIR
 from app.core.database import Database, build_cve_cache_key, row_to_dict, utcnow_iso
 
 _BACKPORT_HINTS = ("ubuntu", "debian", "el7", "el8", "el9", "el10", "rhel", "fedora", "alpine", "deb", "+dfsg", "lts")
+_FEED_CACHE_TTL_SEC = 86400  # 24 hours
+_INTEL_CACHE_DIR = DATA_DIR / "intel_cache"
+
+_EXPLOITDB_CSV_URL = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
+_CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+_NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+_FIRST_EPSS_URL = "https://api.first.org/data/v1/epss"
+
+_CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+_PRODUCT_VER_PATTERNS = [
+    # WhatWeb style: Apache[2.4.49], PHP[8.1.2]
+    re.compile(r"\b([A-Za-z][A-Za-z0-9._+-]{1,30})\[(\d+\.\d+(?:\.\d+)?[A-Za-z0-9._-]*)\]"),
+    # HTTP header / slash style: nginx/1.24.0, Apache/2.4.49, PHP/8.1.0-dev, OpenSSL/1.1.1f
+    re.compile(r"\b([A-Za-z][A-Za-z0-9._-]{1,30})/(\d+\.\d+(?:\.\d+)?[A-Za-z0-9._-]*)"),
+    # Colon style (httpx tech-detect): WordPress:6.4.2, nginx:1.24.0
+    re.compile(r"\b([A-Za-z][A-Za-z0-9._+-]{1,30}):(\d+\.\d+(?:\.\d+)?[A-Za-z0-9._-]*)"),
+    # Banner / underscore / space style: OpenSSH_8.9p1, vsFTPd 2.3.4, Exim 4.91, ProFTPD 1.3.3c
+    re.compile(r"\b(OpenSSH|OpenSSL|Apache(?:\s+httpd)?|nginx|vsFTPd|ProFTPD|Exim|Samba|Postfix|Dovecot|MySQL|MariaDB|PostgreSQL|Redis|MongoDB|Werkzeug|Tomcat|WordPress|Drupal|Joomla|jQuery|PHP|Microsoft-IIS)[_\s]+v?(\d+\.\d+(?:\.\d+)?[A-Za-z0-9._-]*)", re.I),
+]
 
 # Curated local seed advisories for high-impact CVEs (used offline & to corroborate backport nuances)
 _KNOWN_ADVISORIES: List[Dict[str, Any]] = [
@@ -30,7 +61,11 @@ _KNOWN_ADVISORIES: List[Dict[str, Any]] = [
         "affected_lt": (9, 8),
         "affected_gte": (8, 5),
         "summary": "OpenSSH server regreSSHion signal handler race condition (glibc-based Linux prior to 9.8p1 unless vendor-patched).",
-        "references": ["https://nvd.nist.gov/vuln/detail/CVE-2024-6387", "https://www.qualys.com/2024/07/01/cve-2024-6387/regresshion.txt"],
+        "references": [
+            "https://nvd.nist.gov/vuln/detail/CVE-2024-6387",
+            "https://www.qualys.com/2024/07/01/cve-2024-6387/regresshion.txt",
+        ],
+        "exploit_refs": [],
     },
     {
         "product": "apache",
@@ -40,7 +75,14 @@ _KNOWN_ADVISORIES: List[Dict[str, Any]] = [
         "kev": True,
         "exact_versions": {"2.4.49", "2.4.50"},
         "summary": "Apache HTTP Server path traversal and file disclosure flaw (2.4.49 / 2.4.50).",
-        "references": ["https://nvd.nist.gov/vuln/detail/CVE-2021-41773", "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"],
+        "references": [
+            "https://nvd.nist.gov/vuln/detail/CVE-2021-41773",
+            "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+            "https://www.exploit-db.com/exploits/50383",
+        ],
+        "exploit_refs": [
+            {"source": "exploitdb", "id": "50383", "title": "Apache HTTP Server 2.4.49 - Path Traversal (Reference)", "url": "https://www.exploit-db.com/exploits/50383", "date": "2021-10-08", "platform": "linux"},
+        ],
     },
     {
         "product": "nginx",
@@ -52,6 +94,7 @@ _KNOWN_ADVISORIES: List[Dict[str, Any]] = [
         "affected_gte": (0, 6),
         "summary": "nginx 1-byte memory overwrite in DNS resolver when `resolver` directive is enabled (0.6.18–1.20.0).",
         "references": ["https://nvd.nist.gov/vuln/detail/CVE-2021-23017"],
+        "exploit_refs": [],
     },
     {
         "product": "vsftpd",
@@ -60,8 +103,81 @@ _KNOWN_ADVISORIES: List[Dict[str, Any]] = [
         "cvss": 9.8,
         "kev": False,
         "exact_versions": {"2.3.4"},
-        "summary": "vsftpd 2.3.4 smiley backdoor distribution issue.",
-        "references": ["https://nvd.nist.gov/vuln/detail/CVE-2011-2523"],
+        "summary": "vsftpd 2.3.4 compromised distribution backdoor advisory.",
+        "references": [
+            "https://nvd.nist.gov/vuln/detail/CVE-2011-2523",
+            "https://www.exploit-db.com/exploits/17491",
+        ],
+        "exploit_refs": [
+            {"source": "exploitdb", "id": "17491", "title": "vsftpd 2.3.4 - Backdoor Advisory (Reference)", "url": "https://www.exploit-db.com/exploits/17491", "date": "2011-07-05", "platform": "unix"},
+        ],
+    },
+    {
+        "product": "proftpd",
+        "vendor": "proftpd",
+        "cve": "CVE-2010-4221",
+        "cvss": 9.8,
+        "kev": False,
+        "affected_lt": (1, 3, 3, 3),
+        "affected_gte": (1, 2),
+        "summary": "ProFTPD telnet IAC stack-based buffer overflow advisory.",
+        "references": [
+            "https://nvd.nist.gov/vuln/detail/CVE-2010-4221",
+            "https://www.exploit-db.com/exploits/15449",
+        ],
+        "exploit_refs": [
+            {"source": "exploitdb", "id": "15449", "title": "ProFTPD 1.3.2rc3 - 1.3.3b Advisory (Reference)", "url": "https://www.exploit-db.com/exploits/15449", "date": "2010-11-05", "platform": "linux"},
+        ],
+    },
+    {
+        "product": "openssl",
+        "vendor": "openssl",
+        "cve": "CVE-2014-0160",
+        "cvss": 7.5,
+        "kev": True,
+        "exact_versions": {"1.0.1", "1.0.1a", "1.0.1b", "1.0.1c", "1.0.1d", "1.0.1e", "1.0.1f"},
+        "summary": "OpenSSL TLS heartbeat read over-read (Heartbleed) information disclosure.",
+        "references": [
+            "https://nvd.nist.gov/vuln/detail/CVE-2014-0160",
+            "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+            "https://www.exploit-db.com/exploits/32745",
+        ],
+        "exploit_refs": [
+            {"source": "exploitdb", "id": "32745", "title": "OpenSSL 1.0.1f - Heartbleed Advisory (Reference)", "url": "https://www.exploit-db.com/exploits/32745", "date": "2014-04-08", "platform": "multiple"},
+        ],
+    },
+    {
+        "product": "php",
+        "vendor": "php",
+        "cve": "CVE-2024-4577",
+        "cvss": 9.8,
+        "kev": True,
+        "affected_lt": (8, 3, 8),
+        "affected_gte": (8, 3, 0),
+        "summary": "PHP CGI argument injection on Windows configurations (prior to 8.3.8; verify OS/SAPI before confirming).",
+        "references": [
+            "https://nvd.nist.gov/vuln/detail/CVE-2024-4577",
+            "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+        ],
+        "exploit_refs": [],
+    },
+    {
+        "product": "exim",
+        "vendor": "exim",
+        "cve": "CVE-2019-10149",
+        "cvss": 9.8,
+        "kev": True,
+        "affected_lt": (4, 92),
+        "affected_gte": (4, 87),
+        "summary": "Exim MTA 4.87–4.91 address parsing flaw (Return of the WIZard).",
+        "references": [
+            "https://nvd.nist.gov/vuln/detail/CVE-2019-10149",
+            "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+            "https://www.exploit-db.com/exploits/46974",
+        ],
+        "exploit_refs": [
+            {"source": "exploitdb", "id": "46974", "title": "Exim 4.87-4.91 - Advisory (Reference)", "url": "https://www.exploit-db.com/exploits/46974", "date": "2019-06-07", "platform": "linux"},
+        ],
     },
 ]
 
@@ -69,6 +185,26 @@ _KNOWN_ADVISORIES: List[Dict[str, Any]] = [
 def _ver_tuple(ver_str: str) -> Tuple[int, ...]:
     nums = [int(x) for x in re.findall(r"\d+", (ver_str or "").split("-")[0].split("p")[0])[:4]]
     return tuple(nums)
+
+
+def extract_product_version_candidates(raw_text: str) -> List[Tuple[str, str, str]]:
+    """Extract normalized `(product, version, extrainfo)` candidates from banners, headers, or tech tags."""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    found: List[Tuple[str, str, str]] = []
+    seen: set[Tuple[str, str]] = set()
+    for pat in _PRODUCT_VER_PATTERNS:
+        for m in pat.finditer(text):
+            prod = m.group(1).strip()
+            ver = m.group(2).strip()
+            if prod.lower() in ("http", "https", "tls", "ssl", "rfc", "html", "utf", "iso", "mozilla", "chrome", "safari", "applewebkit", "gecko"):
+                continue
+            key = (prod.lower(), ver.lower())
+            if key not in seen:
+                seen.add(key)
+                found.append((prod, ver, text[:200]))
+    return found
 
 
 def normalize_product_version(product: str, version: str = "", extrainfo: str = "", cpe: str = "") -> Dict[str, Any]:
@@ -102,6 +238,15 @@ def normalize_product_version(product: str, version: str = "", extrainfo: str = 
     elif "openssl" in norm_prod:
         norm_prod = "openssl"
         vendor = vendor or "openssl"
+    elif "vsftpd" in norm_prod:
+        norm_prod = "vsftpd"
+        vendor = vendor or "beasts"
+    elif "proftpd" in norm_prod:
+        norm_prod = "proftpd"
+        vendor = vendor or "proftpd"
+    elif "exim" in norm_prod:
+        norm_prod = "exim"
+        vendor = vendor or "exim"
 
     has_backport_indicator = any(h in combined for h in _BACKPORT_HINTS)
     ver_clean_m = re.search(r"(\d+\.\d+(?:\.\d+)?)", raw_ver)
@@ -120,6 +265,7 @@ def _evaluate_local_advisories(norm: Dict[str, Any]) -> List[Dict[str, Any]]:
     matches: List[Dict[str, Any]] = []
     prod = norm["product"]
     ver = norm["version"]
+    raw_ver = (norm.get("raw_version") or "").lower()
     if not ver:
         return matches
     vt = _ver_tuple(ver)
@@ -127,7 +273,7 @@ def _evaluate_local_advisories(norm: Dict[str, Any]) -> List[Dict[str, Any]]:
         if adv["product"] != prod:
             continue
         hit = False
-        if "exact_versions" in adv and ver in adv["exact_versions"]:
+        if "exact_versions" in adv and (ver in adv["exact_versions"] or raw_ver in adv["exact_versions"]):
             hit = True
         elif "affected_lt" in adv and vt and vt < adv["affected_lt"] and vt >= adv.get("affected_gte", (0,)):
             hit = True
@@ -137,19 +283,277 @@ def _evaluate_local_advisories(norm: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "cve": adv["cve"],
                 "cvss": adv["cvss"],
                 "kev": bool(adv.get("kev")),
+                "epss": None,
+                "epss_percentile": None,
                 "confidence": conf,
                 "summary": adv["summary"],
-                "sources": adv["references"],
+                "exploit_refs": list(adv.get("exploit_refs") or []),
+                "sources": list(adv["references"]),
                 "backport_caveat": "Vendor distro string indicates backported security patches are possible." if norm["has_backport_indicator"] else "",
             })
     return matches
 
 
+def _is_fresh(path: Path, ttl_sec: int = _FEED_CACHE_TTL_SEC) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0 and (time.time() - path.stat().st_mtime) < ttl_sec
+    except OSError:
+        return False
+
+
+def _query_local_searchsploit_metadata(query: str, max_results: int = 8) -> List[Dict[str, Any]]:
+    """Query local `searchsploit -j` metadata only (never reads or returns exploit file contents)."""
+    bin_path = shutil.which("searchsploit")
+    if not bin_path or not query.strip():
+        return []
+    try:
+        proc = subprocess.run(
+            [bin_path, "-j", query.strip()],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip().startswith("{"):
+            return []
+        data = json.loads(proc.stdout)
+        out: List[Dict[str, Any]] = []
+        for item in (data.get("RESULTS_EXPLOIT") or [])[:max_results]:
+            edb_id = str(item.get("EDB-ID") or "").strip()
+            if not edb_id.isdigit():
+                continue
+            out.append({
+                "source": "exploitdb_searchsploit",
+                "id": edb_id,
+                "title": str(item.get("Title") or "")[:180],
+                "url": f"https://www.exploit-db.com/exploits/{edb_id}",
+                "date": str(item.get("Date_Published") or item.get("Date") or ""),
+                "platform": str(item.get("Platform") or ""),
+                "codes": str(item.get("Codes") or ""),
+            })
+        return out
+    except Exception:
+        return []
+
+
+def _parse_exploitdb_csv_matches(csv_text: str, *, product: str = "", version: str = "", cve_ids: Optional[List[str]] = None, max_results: int = 8) -> List[Dict[str, Any]]:
+    """Parse official Exploit-DB `files_exploits.csv` metadata index (ID, title, date, platform, CVE codes only)."""
+    cve_set = {c.upper() for c in (cve_ids or []) if c}
+    prod_low = (product or "").lower().strip()
+    ver_low = (version or "").lower().strip()
+    if not cve_set and not (prod_low and ver_low):
+        return []
+    matches: List[Dict[str, Any]] = []
+    reader = csv.DictReader(io.StringIO(csv_text))
+    for row in reader:
+        edb_id = str(row.get("id") or "").strip()
+        if not edb_id.isdigit():
+            continue
+        desc = str(row.get("description") or "").strip()
+        codes = str(row.get("codes") or "").strip()
+        desc_low = desc.lower()
+        hit = False
+        if cve_set and any(c in codes.upper() or c in desc.upper() for c in cve_set):
+            hit = True
+        elif prod_low and ver_low and prod_low in desc_low and re.search(rf"(?<![0-9.]){re.escape(ver_low)}(?![0-9.])", desc_low):
+            hit = True
+        if hit:
+            matches.append({
+                "source": "exploitdb",
+                "id": edb_id,
+                "title": desc[:180],
+                "url": f"https://www.exploit-db.com/exploits/{edb_id}",
+                "date": str(row.get("date_published") or ""),
+                "platform": str(row.get("platform") or ""),
+                "codes": codes,
+            })
+            if len(matches) >= max_results:
+                break
+    return matches
+
+
+def _dedupe_exploit_refs(refs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in refs:
+        key = str(r.get("url") or f"{r.get('source')}:{r.get('id')}")
+        if key and key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
 class VersionIntelService:
-    """Cached CVE/KEV version evaluator with offline fallback and confidence scoring."""
+    """Cached CVE / CISA KEV / EPSS / Exploit-DB metadata evaluator with offline fallback."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._kev_mem: Optional[Dict[str, Dict[str, Any]]] = None
+        self._edb_csv_path = _INTEL_CACHE_DIR / "files_exploits.csv"
+        self._kev_json_path = _INTEL_CACHE_DIR / "cisa_kev.json"
+
+    async def _load_cisa_kev_map(self, *, allow_network: bool = True) -> Dict[str, Dict[str, Any]]:
+        if self._kev_mem is not None:
+            return self._kev_mem
+        raw_text = ""
+        if _is_fresh(self._kev_json_path):
+            raw_text = self._kev_json_path.read_text(encoding="utf-8", errors="ignore")
+        elif allow_network:
+            try:
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    resp = await client.get(_CISA_KEV_URL)
+                    if resp.status_code == 200 and "vulnerabilities" in resp.text:
+                        _INTEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                        self._kev_json_path.write_text(resp.text, encoding="utf-8")
+                        raw_text = resp.text
+            except Exception:
+                pass
+        if not raw_text and self._kev_json_path.is_file():
+            raw_text = self._kev_json_path.read_text(encoding="utf-8", errors="ignore")
+
+        kev_map: Dict[str, Dict[str, Any]] = {}
+        if raw_text:
+            try:
+                data = json.loads(raw_text)
+                for v in data.get("vulnerabilities") or []:
+                    cid = str(v.get("cveID") or "").upper()
+                    if cid:
+                        kev_map[cid] = {
+                            "date_added": str(v.get("dateAdded") or ""),
+                            "due_date": str(v.get("dueDate") or ""),
+                            "required_action": str(v.get("requiredAction") or ""),
+                            "short_description": str(v.get("shortDescription") or ""),
+                        }
+            except Exception:
+                pass
+        self._kev_mem = kev_map
+        return kev_map
+
+    async def _load_exploitdb_csv(self, *, allow_network: bool = True) -> str:
+        """Load cached official Exploit-DB metadata CSV (`id,file,description,date_published,...,codes`)."""
+        if _is_fresh(self._edb_csv_path):
+            return self._edb_csv_path.read_text(encoding="utf-8", errors="ignore")
+        if allow_network:
+            try:
+                async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+                    resp = await client.get(_EXPLOITDB_CSV_URL)
+                    if resp.status_code == 200 and "description" in resp.text[:200].lower():
+                        _INTEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                        self._edb_csv_path.write_text(resp.text, encoding="utf-8")
+                        return resp.text
+            except Exception:
+                pass
+        if self._edb_csv_path.is_file():
+            return self._edb_csv_path.read_text(encoding="utf-8", errors="ignore")
+        return ""
+
+    async def _fetch_epss_scores(self, cve_ids: List[str], *, allow_network: bool = True) -> Dict[str, Tuple[float, float]]:
+        if not allow_network or not cve_ids:
+            return {}
+        clean = sorted({c.upper() for c in cve_ids if _CVE_RE.fullmatch(c.strip())})[:20]
+        if not clean:
+            return {}
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.get(_FIRST_EPSS_URL, params={"cve": ",".join(clean)})
+                if resp.status_code == 200:
+                    out: Dict[str, Tuple[float, float]] = {}
+                    for item in resp.json().get("data") or []:
+                        cid = str(item.get("cve") or "").upper()
+                        if cid:
+                            out[cid] = (float(item.get("epss", 0.0)), float(item.get("percentile", 0.0)))
+                    return out
+        except Exception:
+            pass
+        return {}
+
+    async def _enrich_cves_with_feeds(
+        self,
+        cves: List[Dict[str, Any]],
+        *,
+        product: str = "",
+        version: str = "",
+        allow_network: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Cross-reference discovered CVEs and product+version against Exploit-DB, searchsploit, CISA KEV & FIRST EPSS."""
+        cve_ids = [str(c.get("cve") or "").upper() for c in cves if c.get("cve")]
+        kev_map = await self._load_cisa_kev_map(allow_network=allow_network)
+        epss_map = await self._fetch_epss_scores(cve_ids, allow_network=allow_network)
+
+        edb_refs: List[Dict[str, Any]] = []
+        if allow_network or self._edb_csv_path.is_file():
+            csv_text = await self._load_exploitdb_csv(allow_network=allow_network)
+            if csv_text:
+                edb_refs.extend(_parse_exploitdb_csv_matches(csv_text, product=product, version=version, cve_ids=cve_ids))
+        # Always check optional local `searchsploit -j` metadata when installed
+        if product and version:
+            edb_refs.extend(_query_local_searchsploit_metadata(f"{product} {version}"))
+        for cid in cve_ids[:5]:
+            edb_refs.extend(_query_local_searchsploit_metadata(cid, max_results=3))
+        edb_refs = _dedupe_exploit_refs(edb_refs)
+
+        for c in cves:
+            cid = str(c.get("cve") or "").upper()
+            existing_refs = list(c.get("exploit_refs") or [])
+            matched_edb = [r for r in edb_refs if cid and cid in (r.get("codes", "").upper() + " " + r.get("title", "").upper())]
+            merged_refs = _dedupe_exploit_refs(existing_refs + matched_edb)
+            c["exploit_refs"] = merged_refs
+            src_list = list(c.get("sources") or [])
+            for er in merged_refs:
+                if er.get("url") and er["url"] not in src_list:
+                    src_list.append(er["url"])
+            if cid in kev_map:
+                c["kev"] = True
+                c["kev_due_date"] = kev_map[cid].get("due_date", "")
+                c["kev_required_action"] = kev_map[cid].get("required_action", "")
+                if _CISA_KEV_URL not in src_list and "https://www.cisa.gov/known-exploited-vulnerabilities-catalog" not in src_list:
+                    src_list.append("https://www.cisa.gov/known-exploited-vulnerabilities-catalog")
+            if cid in epss_map:
+                c["epss"] = round(epss_map[cid][0], 5)
+                c["epss_percentile"] = round(epss_map[cid][1], 5)
+            c["sources"] = src_list
+
+        return cves, edb_refs
+
+    async def lookup_cve(self, cve_id: str, *, allow_network: bool = True) -> Dict[str, Any]:
+        """Enrich an isolated CVE ID (e.g., detected by Nuclei) with Exploit-DB, CISA KEV, EPSS & NVD metadata."""
+        cid = (cve_id or "").strip().upper()
+        if not _CVE_RE.fullmatch(cid):
+            return {"cve": cid, "exploit_refs": [], "kev": False, "epss": None, "sources": []}
+        cache_key = build_cve_cache_key("cve", cid, "", "")
+        with self.db.connection() as conn:
+            cached = row_to_dict(conn.execute("SELECT * FROM cve_intel_cache WHERE cache_key = ?", (cache_key,)).fetchone())
+        if cached:
+            cves = json.loads(cached["cves_json"] or "[]")
+            if cves:
+                return {**cves[0], "from_cache": True}
+
+        stub: List[Dict[str, Any]] = [{
+            "cve": cid,
+            "cvss": None,
+            "kev": False,
+            "epss": None,
+            "epss_percentile": None,
+            "exploit_refs": [],
+            "sources": [f"https://nvd.nist.gov/vuln/detail/{cid}"],
+        }]
+        enriched, _ = await self._enrich_cves_with_feeds(stub, allow_network=allow_network)
+        entry = enriched[0]
+        now = utcnow_iso()
+        with self.db.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO cve_intel_cache (cache_key, vendor, product, version, cpe, confidence, cves_json, sources_json, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    cves_json = excluded.cves_json,
+                    sources_json = excluded.sources_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (cache_key, "cve", cid, "", "", "confirmed" if entry.get("kev") else "likely_affected", json.dumps([entry]), json.dumps(entry.get("sources") or []), now),
+            )
+        return {**entry, "from_cache": False}
 
     async def lookup_software(
         self,
@@ -166,6 +570,7 @@ class VersionIntelService:
                 **norm,
                 "confidence": "not_enough_information",
                 "cves": [],
+                "exploit_refs": [],
                 "sources": [],
                 "from_cache": False,
                 "note": "Product banner lacks sufficient version metadata to assess CVEs reliably.",
@@ -175,26 +580,30 @@ class VersionIntelService:
         with self.db.connection() as conn:
             cached = row_to_dict(conn.execute("SELECT * FROM cve_intel_cache WHERE cache_key = ?", (cache_key,)).fetchone())
         if cached:
+            cached_cves = json.loads(cached["cves_json"] or "[]")
+            cached_refs = _dedupe_exploit_refs([r for c in cached_cves for r in (c.get("exploit_refs") or [])])
             return {
                 **norm,
                 "confidence": cached["confidence"],
-                "cves": json.loads(cached["cves_json"] or "[]"),
+                "cves": cached_cves,
+                "exploit_refs": cached_refs,
                 "sources": json.loads(cached["sources_json"] or "[]"),
                 "fetched_at": cached["fetched_at"],
                 "from_cache": True,
             }
 
         cves = _evaluate_local_advisories(norm)
-        sources = sorted({s for item in cves for s in item.get("sources", [])})
 
-        # Optional bounded online query against NVD CPE/keyword API when permitted & online
-        if allow_network and not cves and norm["cpe"]:
+        # Bounded online query against NVD API v2 (by CPE when present, else keywordSearch)
+        if allow_network and not cves:
+            params: Dict[str, Any] = (
+                {"cpeName": norm["cpe"], "resultsPerPage": 5}
+                if norm["cpe"]
+                else {"keywordSearch": f"{norm['product']} {norm['version']}", "resultsPerPage": 5}
+            )
             try:
                 async with httpx.AsyncClient(timeout=6.0) as client:
-                    resp = await client.get(
-                        "https://services.nvd.nist.gov/rest/json/cves/2.0",
-                        params={"cpeName": norm["cpe"], "resultsPerPage": 5},
-                    )
+                    resp = await client.get(_NVD_API_URL, params=params)
                     if resp.status_code == 200:
                         vulns = resp.json().get("vulnerabilities") or []
                         for v in vulns[:5]:
@@ -215,19 +624,33 @@ class VersionIntelService:
                                     "cve": cid,
                                     "cvss": cvss_val,
                                     "kev": False,
+                                    "epss": None,
+                                    "epss_percentile": None,
                                     "confidence": conf,
                                     "summary": desc[:320],
+                                    "exploit_refs": [],
                                     "sources": [f"https://nvd.nist.gov/vuln/detail/{cid}"],
                                     "backport_caveat": "Vendor distro package may include backported security fixes." if norm["has_backport_indicator"] else "",
                                 })
-                                sources.append(f"https://nvd.nist.gov/vuln/detail/{cid}")
             except Exception:
                 pass
+
+        # Enrich with Exploit-DB metadata, optional local searchsploit metadata, CISA KEV & FIRST EPSS
+        cves, product_edb_refs = await self._enrich_cves_with_feeds(
+            cves, product=norm["product"], version=norm["version"], allow_network=allow_network
+        )
+        all_exploit_refs = _dedupe_exploit_refs(
+            product_edb_refs + [r for c in cves for r in (c.get("exploit_refs") or [])]
+        )
+        sources = sorted(
+            {s for item in cves for s in item.get("sources", [])}
+            | {r["url"] for r in all_exploit_refs if r.get("url")}
+        )
 
         top_conf = (
             max((c.get("confidence", "potentially_affected") for c in cves), key=lambda c: {"confirmed": 3, "likely_affected": 2, "potentially_affected": 1}.get(c, 0))
             if cves
-            else "not_enough_information"
+            else ("potentially_affected" if all_exploit_refs else "not_enough_information")
         )
         now = utcnow_iso()
         with self.db.connection() as conn:
@@ -248,6 +671,7 @@ class VersionIntelService:
             **norm,
             "confidence": top_conf,
             "cves": cves,
+            "exploit_refs": all_exploit_refs,
             "sources": sources,
             "fetched_at": now,
             "from_cache": False,

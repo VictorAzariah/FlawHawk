@@ -186,6 +186,28 @@ export function VulnerabilitiesPage({ selectedProjectId }: { selectedProjectId: 
               <strong className="text-zinc-300 block mb-1">Recommended Remediation</strong>
               <p className="text-emerald-300/90">{selected.recommended_fix || 'Review configuration.'}</p>
             </div>
+            {(selected.references || []).filter((r) => /^https?:\/\//i.test(r)).length > 0 && (
+              <div>
+                <strong className="text-zinc-300 block mb-1">Advisory &amp; Exploit-DB / KEV References</strong>
+                <ul className="space-y-1">
+                  {(selected.references || [])
+                    .filter((r) => /^https?:\/\//i.test(r))
+                    .slice(0, 10)
+                    .map((ref) => (
+                      <li key={ref}>
+                        <a
+                          href={ref}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-cyan-400 hover:underline break-all font-mono text-[11px]"
+                        >
+                          {ref}
+                        </a>
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
 
             <div className="border-t border-zinc-800 pt-3 space-y-2">
               <div className="grid grid-cols-2 gap-2">
