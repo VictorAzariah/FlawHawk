@@ -184,8 +184,17 @@ def extract_clean_version(raw: str) -> str:
         and not _ASCII_ART_WORD_RE.search(ln)
         and not _ARGPARSE_USAGE_CONT_RE.match(ln)
         and not ln.lower().startswith(("usage:", "try '", "for more information", "options:"))
+        and not re.search(r"\[(?:warning|error|critical)\]", ln, re.IGNORECASE)
         and len(ln) >= 2
     ]
+    if not usable:
+        usable = [
+            ln
+            for ln in lines
+            if not _ASCII_BANNER_LINE_RE.match(ln)
+            and not _ASCII_ART_WORD_RE.search(ln)
+            and len(ln) >= 2
+        ]
     for ln in usable:
         if re.search(
             r"(?:current\s+version|engine\s+version|version\s*:?\s*v?|gobuster\s+version|testssl\s+version|nmap\s+version|whatweb\s+version|nikto\s+\d|hydra\s+v|medusa\s+v|net-snmp\s+version|ghauri\s+\d)",

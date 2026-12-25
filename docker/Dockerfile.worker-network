@@ -8,9 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Network worker installs Nmap and DNS/network posture utilities without full Kali bloat
+# Network worker installs Nmap, AD/network posture utilities, and isolated enum4linux-ng/NetExec venvs
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    git \
     nmap \
     dnsutils \
     iputils-ping \
@@ -20,11 +21,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     snmp \
     nfs-common \
     rpcbind \
+    hydra \
+    medusa \
+    build-essential \
+    libffi-dev \
+    libssl-dev \
+    libkrb5-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt && \
-    pip install --no-cache-dir ssh-audit bloodhound
+    pip install --no-cache-dir ssh-audit bloodhound && \
+    git clone --depth 1 https://github.com/cddmp/enum4linux-ng.git /opt/enum4linux-ng && \
+    python3 -m venv /opt/enum4linux-venv && \
+    /opt/enum4linux-venv/bin/pip install --no-cache-dir --upgrade pip impacket ldap3 PyYAML && \
+    printf '#!/bin/sh\nexec /opt/enum4linux-venv/bin/python /opt/enum4linux-ng/enum4linux-ng.py "$@"\n' > /usr/local/bin/enum4linux-ng && \
+    chmod +x /usr/local/bin/enum4linux-ng && \
+    python3 -m venv /opt/nxc-venv && \
+    /opt/nxc-venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    /opt/nxc-venv/bin/pip install --no-cache-dir git+https://github.com/Pennyw0rth/NetExec.git && \
+    ln -sf /opt/nxc-venv/bin/nxc /usr/local/bin/nxc && \
+    ln -sf /opt/nxc-venv/bin/netexec /usr/local/bin/netexec
 
 COPY backend /app/backend
 COPY flawhawk /app/flawhawk

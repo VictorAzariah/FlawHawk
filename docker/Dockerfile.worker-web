@@ -8,26 +8,43 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Web worker bundles PathPlunderer, EndpointGalaxy, and Wordlists with optional Go web tools
+# Web worker bundles PathPlunderer, EndpointGalaxy, Wordlists, and web/API/TLS/recon tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
     unzip \
     tar \
-    sqlmap \
     whatweb \
     testssl.sh \
+    libnet-ssleay-perl \
+    libjson-perl \
+    libwhisker2-perl \
+    libxml-writer-perl \
+    ruby \
+    ruby-dev \
+    build-essential \
+    libcurl4-openssl-dev \
+    libxml2-dev \
+    libxslt1-dev \
+    zlib1g-dev \
+    default-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt && \
-    pip install --no-cache-dir offat wapiti3 git+https://github.com/r0oth3x49/ghauri.git && \
+    pip install --no-cache-dir sqlmap offat wapiti3 git+https://github.com/r0oth3x49/ghauri.git && \
     python3 -m venv /opt/pynt-venv && \
     /opt/pynt-venv/bin/pip install --no-cache-dir pyntcli && \
     ln -sf /opt/pynt-venv/bin/pynt /usr/local/bin/pynt || true
 
-# Install checksum-verified ProjectDiscovery, Gobuster & Kiterunner web/API utilities
+# Install Nikto (upstream) and WPScan (official Ruby gem)
+RUN git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto \
+    && chmod +x /opt/nikto/program/nikto.pl \
+    && ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
+    && gem install --no-document wpscan
+
+# Install checksum-verified ProjectDiscovery, Gobuster, Kiterunner, Feroxbuster, Amass & OWASP ZAP utilities
 ARG NUCLEI_VERSION=3.11.1
 ARG KATANA_VERSION=1.9.0
 ARG HTTPX_VERSION=1.13.1
@@ -35,10 +52,14 @@ ARG SUBFINDER_VERSION=2.17.0
 ARG DNSX_VERSION=1.3.1
 ARG GOBUSTER_VERSION=3.8.2
 ARG KITERUNNER_VERSION=1.0.2
+ARG FEROXBUSTER_VERSION=2.14.0
+ARG AMASS_VERSION=5.1.3
+ARG ZAP_VERSION=2.17.1
+ARG ZAP_SHA256=422ef5424c291a6ed7154894e83df3f4e6fbad511465c0ceaf0fc47b0eb24a58
 RUN arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
-         amd64) pd_arch="linux_amd64"; gb_arch="Linux_x86_64" ;; \
-         arm64) pd_arch="linux_arm64"; gb_arch="Linux_arm64" ;; \
+         amd64) pd_arch="linux_amd64"; gb_arch="Linux_x86_64"; fb_arch="x86_64-linux-feroxbuster.zip"; am_arch="linux_amd64" ;; \
+         arm64) pd_arch="linux_arm64"; gb_arch="Linux_arm64"; fb_arch="aarch64-linux-feroxbuster.zip"; am_arch="linux_arm64" ;; \
          *) echo "Unsupported arch: $arch" && exit 1 ;; \
        esac \
     && install_pd() { \
@@ -68,6 +89,24 @@ RUN arch="$(dpkg --print-architecture)" \
     && tar -xzf /tmp/kiterunner.tar.gz -C /usr/local/bin kr \
     && chmod +x /usr/local/bin/kr \
     && rm -f /tmp/kiterunner.tar.gz /tmp/kiterunner_checksums.txt \
+    && curl -fsSL "https://github.com/epi052/feroxbuster/releases/download/v${FEROXBUSTER_VERSION}/${fb_arch}" -o /tmp/feroxbuster.zip \
+    && unzip -qo /tmp/feroxbuster.zip feroxbuster -d /usr/local/bin \
+    && chmod +x /usr/local/bin/feroxbuster \
+    && rm -f /tmp/feroxbuster.zip \
+    && curl -fsSL "https://github.com/owasp-amass/amass/releases/download/v${AMASS_VERSION}/amass_${am_arch}.tar.gz" -o /tmp/amass.tar.gz \
+    && curl -fsSL "https://github.com/owasp-amass/amass/releases/download/v${AMASS_VERSION}/amass_checksums.txt" -o /tmp/amass_checksums.txt \
+    && (cd /tmp && grep "amass_${am_arch}.tar.gz$" amass_checksums.txt | awk '{print $1 "  amass.tar.gz"}' | sha256sum -c -) \
+    && mkdir -p /tmp/amass_extract \
+    && tar -xzf /tmp/amass.tar.gz -C /tmp/amass_extract \
+    && cp "$(find /tmp/amass_extract -type f -name amass | head -n 1)" /usr/local/bin/amass \
+    && chmod +x /usr/local/bin/amass \
+    && rm -rf /tmp/amass.tar.gz /tmp/amass_checksums.txt /tmp/amass_extract \
+    && curl -fsSL "https://github.com/zaproxy/zaproxy/releases/download/v${ZAP_VERSION}/ZAP_${ZAP_VERSION}_Linux.tar.gz" -o /tmp/zap.tar.gz \
+    && echo "${ZAP_SHA256}  /tmp/zap.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/zaproxy \
+    && tar -xzf /tmp/zap.tar.gz --strip-components=1 -C /opt/zaproxy \
+    && ln -sf /opt/zaproxy/zap.sh /usr/local/bin/zap.sh \
+    && rm -f /tmp/zap.tar.gz \
     && nuclei -update-templates || true
 
 COPY backend /app/backend

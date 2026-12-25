@@ -8,16 +8,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Cloud & container worker includes Trivy from Aqua Security's official GitHub release with pinned SHA-256 verification
+# Cloud & container worker includes Trivy (SHA-256 verified), cloud-enum, gcloud CLI, and Prowler v5
 ARG TRIVY_VERSION=0.77.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     tar \
+    cloud-enum \
     && arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
-         amd64) trivy_arch="Linux-64bit" ;; \
-         arm64) trivy_arch="Linux-ARM64" ;; \
+         amd64) trivy_arch="Linux-64bit"; gcp_arch="linux-x86_64" ;; \
+         arm64) trivy_arch="Linux-ARM64"; gcp_arch="linux-arm" ;; \
          *) echo "Unsupported arch: $arch" && exit 1 ;; \
        esac \
     && curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_${trivy_arch}.tar.gz" -o "/tmp/trivy_${TRIVY_VERSION}_${trivy_arch}.tar.gz" \
@@ -26,6 +27,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && tar -xzf "/tmp/trivy_${TRIVY_VERSION}_${trivy_arch}.tar.gz" -C /usr/local/bin trivy \
     && rm -f "/tmp/trivy_${TRIVY_VERSION}_${trivy_arch}.tar.gz" /tmp/checksums.txt /tmp/target.sha256 \
     && trivy --version \
+    && curl -fsSL "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-${gcp_arch}.tar.gz" -o /tmp/gcloud.tar.gz \
+    && tar -xzf /tmp/gcloud.tar.gz -C /opt \
+    && ln -sf /opt/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud \
+    && rm -f /tmp/gcloud.tar.gz \
+    && gcloud --version | head -n 1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt

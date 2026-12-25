@@ -108,10 +108,7 @@ def _venv_script_candidates(names: List[str]) -> List[Path]:
     return cands
 
 
-_DOCKER_FALLBACK_SERVICE: Dict[str, str] = {
-    "cloud_enum": "worker-cloud",
-    "feroxbuster": "worker-web",
-}
+_DOCKER_FALLBACK_SERVICE: Dict[str, str] = {}
 
 
 class ToolManager:
@@ -311,6 +308,11 @@ class ToolManager:
                 "        raw = 'rpcbind (system)'\n"
                 "    elif name in ('cloud_enum', 'bloodhound_python'):\n"
                 "        raw = 'installed'\n"
+                "    elif name == 'zap':\n"
+                "        import glob, re as _re\n"
+                "        jars = glob.glob('/opt/zaproxy/zap-*.jar') + glob.glob('/usr/share/zaproxy/zap-*.jar')\n"
+                "        m = _re.search(r'zap-(\\d+(?:\\.\\d+)+)\\.jar', jars[0]) if jars else None\n"
+                "        raw = m.group(1) if m else ''\n"
                 "    elif name in ('offat', 'ssh_audit', 'arjun', 'ghauri', 'schemathesis', 'wapiti'):\n"
                 "        import importlib.metadata\n"
                 "        dist = {'ssh_audit': 'ssh-audit', 'wapiti': 'wapiti3'}.get(name, name)\n"
@@ -320,13 +322,13 @@ class ToolManager:
                 "            raw = ''\n"
                 "    if not raw and vcmd:\n"
                 "        try:\n"
-                "            pr = subprocess.run([exe] + vcmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)\n"
+                "            pr = subprocess.run([exe] + vcmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12.0)\n"
                 "            raw = ((pr.stdout or '') + '\\n' + (pr.stderr or '')).strip()\n"
                 "        except Exception:\n"
                 "            raw = ''\n"
                 "    elif not raw and name == 'ssh_audit':\n"
                 "        try:\n"
-                "            pr = subprocess.run([exe, '-h'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)\n"
+                "            pr = subprocess.run([exe, '-h'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12.0)\n"
                 "            raw = ((pr.stdout or '') + '\\n' + (pr.stderr or '')).strip()\n"
                 "        except Exception:\n"
                 "            raw = ''\n"
@@ -384,7 +386,7 @@ class ToolManager:
             return None, None, f"{meta['display_name']} is an external/desktop integration and cannot be installed inside a worker container."
         if name in ("pathplunderer", "endpoint_galaxy"):
             return None, None, f"{meta['display_name']} is a bundled local module and is preserved from updates."
-        if name in ("burpsuite", "bloodhound", "gcloud", "lazys3", "zap"):
+        if name in ("burpsuite", "bloodhound", "lazys3"):
             return None, None, f"{meta['display_name']} is an optional desktop/external tool. Install it on your host OS instead."
 
         # Map host-only Debian/release tools cleanly if user explicitly clicks Install
@@ -408,6 +410,44 @@ class ToolManager:
                 script = "python3 -m venv /opt/prowler-venv && /opt/prowler-venv/bin/pip install --no-cache-dir --upgrade pip prowler && ln -sf /opt/prowler-venv/bin/prowler /usr/local/bin/prowler"
             else:
                 script = "/opt/prowler-venv/bin/pip install --no-cache-dir --upgrade prowler"
+            return target_svc, ["sh", "-c", script], None
+        if name == "netexec":
+            script = (
+                "python3 -m venv /opt/nxc-venv && /opt/nxc-venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel && "
+                "/opt/nxc-venv/bin/pip install --no-cache-dir --upgrade git+https://github.com/Pennyw0rth/NetExec.git && "
+                "ln -sf /opt/nxc-venv/bin/nxc /usr/local/bin/nxc && ln -sf /opt/nxc-venv/bin/netexec /usr/local/bin/netexec"
+                if action == "install"
+                else "/opt/nxc-venv/bin/pip install --no-cache-dir --upgrade git+https://github.com/Pennyw0rth/NetExec.git"
+            )
+            return target_svc, ["sh", "-c", script], None
+        if name == "enum4linux_ng":
+            script = (
+                "git clone --depth 1 https://github.com/cddmp/enum4linux-ng.git /opt/enum4linux-ng && "
+                "python3 -m venv /opt/enum4linux-venv && /opt/enum4linux-venv/bin/pip install --no-cache-dir --upgrade pip impacket ldap3 PyYAML && "
+                "printf '#!/bin/sh\\nexec /opt/enum4linux-venv/bin/python /opt/enum4linux-ng/enum4linux-ng.py \"$@\"\\n' > /usr/local/bin/enum4linux-ng && "
+                "chmod +x /usr/local/bin/enum4linux-ng"
+                if action == "install"
+                else "git -C /opt/enum4linux-ng pull --ff-only"
+            )
+            return target_svc, ["sh", "-c", script], None
+        if name == "nikto":
+            script = (
+                "git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto && chmod +x /opt/nikto/program/nikto.pl && ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto"
+                if action == "install"
+                else "git -C /opt/nikto pull --ff-only"
+            )
+            return target_svc, ["sh", "-c", script], None
+        if name == "wpscan":
+            script = "gem install --no-document wpscan" if action == "install" else "gem update --no-document wpscan"
+            return target_svc, ["sh", "-c", script], None
+        if name == "gcloud":
+            script = (
+                "gcloud components update --quiet"
+                if action == "update"
+                else "set -eu; arch=$(dpkg --print-architecture); case \"$arch\" in amd64) ga=linux-x86_64;; arm64) ga=linux-arm;; *) exit 1;; esac; "
+                     "curl -fsSL \"https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-${ga}.tar.gz\" -o /tmp/gcloud.tgz && "
+                     "tar -xzf /tmp/gcloud.tgz -C /opt && ln -sf /opt/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud && rm -f /tmp/gcloud.tgz"
+            )
             return target_svc, ["sh", "-c", script], None
 
         # Checksum-verified official GitHub release updaters (when upstream binaries live in /usr/local/bin)
