@@ -98,7 +98,8 @@ def test_nuclei_safe_tags_and_jsonl_parser():
     cmd_default = build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080")
     assert "-tags" not in cmd_default
     assert "-etags" in cmd_default
-    assert "dos,exploit,bruteforce,brute-force,fuzz" in cmd_default
+    etags_default = cmd_default[cmd_default.index("-etags") + 1]
+    assert etags_default == "dos,exploit,bruteforce,brute-force"
     assert "-rl" not in cmd_default
 
     cmd_low = build_safe_nuclei_command("nuclei", "http://127.0.0.1:8080", risk_level="low")

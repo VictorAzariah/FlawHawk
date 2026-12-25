@@ -93,7 +93,7 @@ RISK_PROFILES: Dict[RiskLevel, RiskExecutionProfile] = {
     "medium": RiskExecutionProfile(
         level="medium",
         label="MEDIUM — Comprehensive Assessment",
-        description="Standard authorized VAPT depth: equivalent of `nuclei -u <target>` with no `-rl` cap (excluding DoS/exploit/brute/fuzz), Nmap `--min-rate 140` safe+vuln NSE, SQLi non-destructive checks, JS/API audit.",
+        description="Standard authorized VAPT depth: equivalent of `nuclei -u <target>` with no `-rl` cap (excluding DoS/exploit/brute), Nmap `--min-rate 140` safe+vuln NSE, SQLi non-destructive checks, JS/API audit.",
         operational_impact="Moderate (no forced `-rl` cap on Nuclei; Nmap `--min-rate 140`; executes standard non-DoS Nuclei templates and safe Nmap vuln NSE scripts)",
         nmap_rate_pps=140.0,
         nmap_timing="-T3",
@@ -101,7 +101,7 @@ RISK_PROFILES: Dict[RiskLevel, RiskExecutionProfile] = {
         nmap_top_ports=1000,
         nuclei_mode="default_target_safe_filtered",
         nuclei_tags=[],  # Empty tag list = full default Nuclei run (`nuclei -u target -etags ...`)
-        nuclei_exclude_tags=["dos", "exploit", "bruteforce", "brute-force", "fuzz"],
+        nuclei_exclude_tags=["dos", "exploit", "bruteforce", "brute-force"],
         nuclei_rate_limit=None,  # No -rl flag on MEDIUM; uses Nuclei's built-in default
         nuclei_concurrency=6,
         enable_js_deep_scan=True,
