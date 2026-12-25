@@ -166,7 +166,7 @@ export function AIAssistantPage({
                 {m.text}
               </div>
             ))}
-            {loading && <div className="text-zinc-400 italic">Generating analysis...</div>}
+            {loading && <div className="text-zinc-400 italic">Generating analysis (local CPU models like qwen3.5:2b may take 30–180s depending on RAM/CPU)...</div>}
           </div>
           <div className="p-3 border-t border-zinc-800 flex gap-2">
             <input

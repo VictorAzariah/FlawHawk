@@ -50,12 +50,12 @@ TASK_GUIDANCE: Dict[str, str] = {
 BUILTIN_QWEN_METADATA = {
     "model_id": "qwen3.5:2b",
     "quantization": "Q4_K_M",
-    "estimated_ram_gb": 1.3,
+    "estimated_ram_gb": 2.9,
     "gguf_sources": [
         "unsloth/Qwen3.5-2B-GGUF",
         "bartowski/Qwen_Qwen3.5-2B-GGUF",
     ],
-    "note": "Lightweight 2B quantized model suited for 16 GB RAM CPU/iGPU hosts via local Ollama runtime.",
+    "note": "Lightweight 2B quantized model (~2.7 GB on disk, ~2.9 GB RSS) suited for 16 GB RAM hosts or GPU-backed Ollama runtimes.",
 }
 
 
@@ -160,7 +160,7 @@ class AIService:
             if cfg["local_ai_only"] and not is_local_ai_endpoint(cand):
                 continue
             try:
-                async with httpx.AsyncClient(timeout=4.0) as client:
+                async with httpx.AsyncClient(timeout=8.0) as client:
                     resp = await client.get(f"{cand}/api/tags")
                     resp.raise_for_status()
                     models = [m.get("name") for m in (resp.json().get("models") or []) if m.get("name")]
@@ -272,9 +272,14 @@ class AIService:
             probe = await self.test_ollama(None if pref_url in ("http://127.0.0.1:11434", "http://ollama:11434", "") else pref_url)
             base_url = probe["url"] if probe["connected"] else pref_url
             model_id = cfg["builtin_qwen_model"] if provider == "builtin_qwen" else cfg["ollama_model"]
+            num_predict = 256 if req.task_type == "chat" else 512
             payload: Dict[str, Any] = {
                 "model": model_id,
                 "stream": False,
+                "options": {
+                    "num_ctx": 2048,
+                    "num_predict": num_predict,
+                },
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -283,13 +288,22 @@ class AIService:
             if "qwen3" in model_id.lower():
                 payload["think"] = False
             try:
-                async with httpx.AsyncClient(timeout=120.0) as client:
+                async with httpx.AsyncClient(timeout=240.0) as client:
                     resp = await client.post(f"{base_url}/api/chat", json=payload)
                     resp.raise_for_status()
-                    msg = (resp.json().get("message") or {}).get("content", "")
+                    message_obj = resp.json().get("message") or {}
+                    msg = (message_obj.get("content") or "").strip() or (message_obj.get("thinking") or "").strip()
+                    if not msg:
+                        raise RuntimeError(f"Model '{model_id}' returned an empty response.")
                     return {"provider": provider, "model": model_id, "privacy_mode": "local_only", "response": msg}
+            except httpx.ReadTimeout as exc:
+                raise RuntimeError(
+                    f"Local AI ({provider} / {model_id}) timed out after 240s generating a response on {base_url}. "
+                    "On CPU-only or RAM-constrained hosts, model loading and generation can be slow (check host RAM/swap, close heavy apps, or switch to a smaller model)."
+                ) from exc
             except Exception as exc:
-                raise RuntimeError(f"Local AI ({provider}) connection failed: {type(exc).__name__}: {redact_secrets(str(exc))}") from exc
+                detail = redact_secrets(str(exc)) or type(exc).__name__
+                raise RuntimeError(f"Local AI ({provider}) connection failed: {type(exc).__name__}: {detail}") from exc
 
         if provider == "openrouter":
             if not cfg["openrouter_disclosure_accepted"] and not req.confirm_external_transmission:
