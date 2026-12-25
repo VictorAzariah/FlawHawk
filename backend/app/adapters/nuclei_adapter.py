@@ -103,6 +103,10 @@ def build_safe_nuclei_command(
         "-retries",
         "1",
         "-duc",
+        "-stats",
+        "-sj",
+        "-si",
+        "3",
         "-jsonl",
         "-silent",
         "-nc",
@@ -181,6 +185,10 @@ def build_specific_cve_command(
         "-retries",
         "1",
         "-duc",
+        "-stats",
+        "-sj",
+        "-si",
+        "3",
         "-jsonl",
         "-silent",
         "-nc",
@@ -208,7 +216,7 @@ class NucleiAdapter:
         *,
         rate_limit_rps: Optional[float] = None,
         risk_level: str = "medium",
-        timeout_sec: float = 900.0,
+        timeout_sec: Optional[float] = None,
         extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[NucleiFindingRecord]]:
         if not self.binary:
@@ -241,7 +249,7 @@ class NucleiAdapter:
         cve_ids_raw: str,
         *,
         rate_limit_rps: float = 5.0,
-        timeout_sec: float = 240.0,
+        timeout_sec: Optional[float] = None,
     ) -> tuple[ExecutionResult, List[NucleiFindingRecord]]:
         """Execute targeted non-DoS Nuclei template check (`-id CVE-...`) for user-specified CVE(s)."""
         cves = validate_cve_ids(cve_ids_raw)

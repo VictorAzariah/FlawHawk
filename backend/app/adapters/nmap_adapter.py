@@ -159,6 +159,8 @@ def build_tcp_profile_command(
         str(safe_rate),
         "--max-retries",
         str(safe_retries),
+        "--stats-every",
+        "5s",
         "-oX",
         "-",
     ])
@@ -223,6 +225,8 @@ def build_udp_important_command(
         str(safe_rate),
         "--max-retries",
         "1",
+        "--stats-every",
+        "5s",
         "-oX",
         "-",
         *targets,
@@ -269,6 +273,8 @@ def build_service_enum_command(
         str(safe_rate),
         "--max-retries",
         "2",
+        "--stats-every",
+        "5s",
         "-oX",
         "-",
         target,
@@ -407,7 +413,7 @@ class NmapAdapter:
         ctx: Optional[TaskContext],
         args: List[str],
         *,
-        timeout_sec: float = 900.0,
+        timeout_sec: Optional[float] = None,
     ) -> tuple[ExecutionResult, List[NmapHostResult]]:
         if not self.binary:
             raise FileNotFoundError("Nmap executable is not installed on this host.")

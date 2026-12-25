@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -38,6 +40,7 @@ class ExecutionResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    cancelled_by_user: bool = False
 
 
 FORBIDDEN_GENERIC_CUSTOM_FLAGS = {
@@ -83,24 +86,35 @@ def format_command_display(args: List[str]) -> str:
     return shlex.join(args)
 
 
+_NMAP_TASKPROG_RE = re.compile(r'<taskprogress[^>]*\btask="([^"]+)"[^>]*\bpercent="([\d.]+)"', re.IGNORECASE)
+_NMAP_OPEN_PORT_RE = re.compile(r'<state\s+state="open"', re.IGNORECASE)
+
+
 async def run_managed_subprocess(
     ctx: Optional[TaskContext],
     args: List[str],
     *,
     cwd: str,
-    timeout_sec: float = 300.0,
+    timeout_sec: Optional[float] = None,
     tool_version: str = "",
     env: Optional[Dict[str, str]] = None,
     redact_values: Optional[List[str]] = None,
 ) -> ExecutionResult:
     """
-    Execute a validated argument list without shell=True, stream output lines to task logs,
-    enforce timeouts, and support cooperative pause/cancel/process-tree termination.
+    Execute a validated argument list without shell=True, stream output & real telemetry
+    (Nuclei `-sj` RPS/progress/matched, Nmap `<taskprogress>` & open ports, Katana URL count)
+    to task logs/Redis, and support cooperative per-process cancellation with zero orphan PIDs.
+    When `timeout_sec` is None or <= 0, the process runs without a premature timeout until
+    it finishes or the user cancels it.
     """
     cmd_str = format_command_display(args)
     if redact_values:
         from app.core.security import redact_secrets
         cmd_str = redact_secrets(cmd_str, redact_values)
+    exe_low = os.path.basename(args[0]).lower() if args else ""
+    is_nuclei = "nuclei" in exe_low
+    is_nmap = "nmap" in exe_low
+    is_katana = "katana" in exe_low
     if ctx:
         ctx.update(executed_command=cmd_str, working_directory=cwd, tool_version=tool_version, status="running")
         ctx.log(f"Executing: {cmd_str}")
@@ -117,10 +131,59 @@ async def run_managed_subprocess(
 
     stdout_chunks: List[str] = []
     stderr_chunks: List[str] = []
+    live_counts = {"ports": 0, "urls": 0, "findings": 0, "last_stat_log": 0.0}
+
+    def _parse_telemetry_line(text: str, is_err: bool) -> bool:
+        if not ctx or not text:
+            return False
+        if is_nuclei and text.startswith("{") and '"rps"' in text and '"percent"' in text:
+            try:
+                st = json.loads(text)
+                rps = float(st.get("rps") or 0)
+                pct = float(st.get("percent") or 0)
+                matched = int(st.get("matched") or 0)
+                reqs = int(st.get("requests") or 0)
+                total = int(st.get("total") or 0)
+                live_counts["findings"] = max(live_counts["findings"], matched)
+                ctx.update(
+                    current_rate=round(rps, 2),
+                    progress=round(min(max(pct, 0.0), 100.0), 1),
+                    progress_indeterminate=0,
+                    live_findings_hint=live_counts["findings"],
+                )
+                now = time.monotonic()
+                if now - live_counts["last_stat_log"] >= 15.0 or pct >= 100.0:
+                    live_counts["last_stat_log"] = now
+                    ctx.log(f"[STATS] Nuclei: {pct:.0f}% | {reqs}/{total} reqs | {rps:.0f} req/s | matched={matched}")
+                return True
+            except Exception:
+                return False
+        if is_nmap:
+            mp = _NMAP_TASKPROG_RE.search(text)
+            if mp:
+                try:
+                    t_name, pct_s = mp.group(1), float(mp.group(2))
+                    ctx.update(progress=round(min(max(pct_s, 0.0), 100.0), 1), progress_indeterminate=0)
+                    now = time.monotonic()
+                    if now - live_counts["last_stat_log"] >= 15.0:
+                        live_counts["last_stat_log"] = now
+                        ctx.log(f"[STATS] Nmap ({t_name}): {pct_s:.1f}%")
+                except Exception:
+                    pass
+                return True
+            if not is_err and _NMAP_OPEN_PORT_RE.search(text):
+                live_counts["ports"] += 1
+                ctx.update(live_ports_hint=live_counts["ports"])
+        if is_katana and not is_err and text.startswith("{") and '"request"' in text:
+            live_counts["urls"] += 1
+            if live_counts["urls"] == 1 or live_counts["urls"] % 5 == 0:
+                ctx.update(live_urls_hint=live_counts["urls"])
+        return False
 
     async def _read_stream(stream: Optional[asyncio.StreamReader], sink: List[str], level: str) -> None:
         if stream is None:
             return
+        is_err = level == "WARN"
         while True:
             line = await stream.readline()
             if not line:
@@ -131,15 +194,39 @@ async def run_managed_subprocess(
                 text = redact_secrets(text, redact_values)
             sink.append(text)
             if ctx and text:
-                ctx.log(text, level=level)
+                if not _parse_telemetry_line(text, is_err):
+                    if not (is_nmap and text.lstrip().startswith("<")):
+                        ctx.log(text, level=level)
 
     timed_out = False
+    cancelled_by_user = False
+
+    async def _watch_step_cancel() -> None:
+        nonlocal cancelled_by_user
+        if ctx is None:
+            return
+        check_fn = getattr(ctx, "is_step_cancelled", None)
+        if not callable(check_fn):
+            return
+        while proc.returncode is None:
+            if check_fn():
+                cancelled_by_user = True
+                await terminate_process_tree(proc)
+                ctx.log(f"Process '{exe_low}' cancelled by user request; continuing remaining stages.", level="WARN")
+                return
+            await asyncio.sleep(0.5)
+
+    read_task = asyncio.gather(
+        _read_stream(proc.stdout, stdout_chunks, "INFO"),
+        _read_stream(proc.stderr, stderr_chunks, "WARN"),
+    )
+    cancel_task = asyncio.create_task(_watch_step_cancel())
     try:
-        read_tasks = asyncio.gather(
-            _read_stream(proc.stdout, stdout_chunks, "INFO"),
-            _read_stream(proc.stderr, stderr_chunks, "WARN"),
-        )
-        await asyncio.wait_for(asyncio.gather(read_tasks, proc.wait()), timeout=timeout_sec)
+        runner = asyncio.gather(read_task, proc.wait())
+        if timeout_sec is not None and timeout_sec > 0:
+            await asyncio.wait_for(runner, timeout=timeout_sec)
+        else:
+            await runner
     except asyncio.TimeoutError:
         timed_out = True
         await terminate_process_tree(proc)
@@ -149,10 +236,21 @@ async def run_managed_subprocess(
         await terminate_process_tree(proc)
         raise
     finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+        try:
+            await cancel_task
+        except (asyncio.CancelledError, Exception):
+            pass
         if ctx:
             ctx.unregister_process(proc)
 
-    exit_code = proc.returncode if proc.returncode is not None else -1
+    if not cancelled_by_user and ctx is not None:
+        check_fn = getattr(ctx, "is_step_cancelled", None)
+        if callable(check_fn) and check_fn():
+            cancelled_by_user = True
+
+    exit_code = -15 if cancelled_by_user else (proc.returncode if proc.returncode is not None else -1)
     return ExecutionResult(
         command=args,
         command_str=cmd_str,
@@ -162,6 +260,7 @@ async def run_managed_subprocess(
         stdout="\n".join(stdout_chunks),
         stderr="\n".join(stderr_chunks),
         timed_out=timed_out,
+        cancelled_by_user=cancelled_by_user,
     )
 
 

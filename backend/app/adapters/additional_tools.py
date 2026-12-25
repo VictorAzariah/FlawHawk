@@ -105,7 +105,7 @@ async def run_whatweb_fingerprint(
     with tempfile.TemporaryDirectory(prefix="flawhawk_whatweb_") as tmpdir:
         out_json = Path(tmpdir) / "whatweb.json"
         args = [whatweb_bin, "-a", "1", "--color=never", f"--log-json={out_json}", target_url]
-        res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=60.0, tool_version=ver)
+        res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=None, tool_version=ver)
         raw = out_json.read_text(encoding="utf-8", errors="ignore") if out_json.is_file() else res.stdout
     return res, parse_whatweb_json(raw)
 
@@ -150,7 +150,7 @@ async def run_nikto_safe(
     target_url: str,
     *,
     risk_level: str = "medium",
-    timeout_sec: float = 360.0,
+    timeout_sec: Optional[float] = None,
 ) -> tuple[ExecutionResult, List[Dict[str, Any]]]:
     ver = (await probe_version(nikto_bin, ["-Version"])) or "unknown"
     r_lvl = (risk_level or "medium").lower().strip()
@@ -159,8 +159,8 @@ async def run_nikto_safe(
         if r_lvl == "low":
             args = [nikto_bin, "-h", target_url, "-Tuning", "12", "-Pause", "1", "-maxtime", "90s", "-Format", "json", "-o", str(out_path)]
         else:
-            # Standard comprehensive Nikto tuning excluding category 6 (Denial of Service)
-            args = [nikto_bin, "-h", target_url, "-Tuning", "12345789abc", "-maxtime", "300s", "-Format", "json", "-o", str(out_path)]
+            # Standard comprehensive Nikto tuning excluding category 6 (Denial of Service); no premature cap
+            args = [nikto_bin, "-h", target_url, "-Tuning", "12345789abc", "-Format", "json", "-o", str(out_path)]
         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=timeout_sec, tool_version=ver)
         raw = out_path.read_text(encoding="utf-8", errors="ignore") if out_path.is_file() else ""
         return res, parse_nikto_json(raw, target_url)
@@ -266,7 +266,7 @@ async def run_testssl_audit(ctx: Optional[TaskContext], testssl_bin: str, host: 
     with tempfile.TemporaryDirectory(prefix="flawhawk_testssl_") as tmpdir:
         out_file = Path(tmpdir) / "testssl.json"
         args = [testssl_bin, "--quiet", "--fast", "--jsonfile", str(out_file), f"{host}:{port}"]
-        res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=180.0, tool_version=ver)
+        res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=None, tool_version=ver)
         raw = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.is_file() else ""
         return res, parse_testssl_json(raw, port)
 
@@ -517,7 +517,7 @@ async def run_arjun_discovery(
     target_url: str,
     *,
     rate_limit_rps: float = 2.0,
-    timeout_sec: float = 60.0,
+    timeout_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Rate-limited hidden HTTP/API query parameter discovery using Arjun."""
     ver = (await probe_version(bin_path, ["-h"])) or "arjun"

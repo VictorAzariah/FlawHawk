@@ -75,7 +75,7 @@ def test_wapiti_risk_tiers_and_forbidden_modules():
     assert cmd_low[cmd_low.index("-m") + 1] == ",".join(WAPITI_SAFE_MODULES)
 
     cmd_med = build_safe_wapiti_command("wapiti", "http://127.0.0.1:8080", "/tmp/out.json", risk_level="medium")
-    assert cmd_med[cmd_med.index("--max-scan-time") + 1] == "240"
+    assert "--max-scan-time" not in cmd_med
     assert cmd_med[cmd_med.index("-m") + 1] == "common,-exec,-shellshock,-buster,-brute_login_form"
 
     # Explicit intrusive modules require approval across all risk levels
@@ -336,3 +336,109 @@ def test_surface_ip_inventory_registered_in_tools_manager(api_client):
         with TestClient(create_app(container=test_app.state.container)) as fresh_client:
             assert fresh_client.get("/api/health").status_code == 200
     mock_refresh.assert_awaited_once_with(force=True)
+
+
+def test_cancel_current_process_skips_only_active_step_and_keeps_task_alive(api_client):
+    from app.adapters.base import run_managed_subprocess
+
+    client, test_app = api_client
+    pid = _create_project(client, name="CancelProcessProj")
+    te = test_app.state.container.task_engine
+    stage_flags = {"stage2_ran": False}
+
+    async def _runner(ctx):
+        ctx.begin_step("slow_sleep_proc")
+        try:
+            r1 = await run_managed_subprocess(
+                ctx,
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                cwd="/tmp",
+                timeout_sec=None,
+            )
+        finally:
+            ctx.end_step()
+        assert r1.cancelled_by_user is True
+        stage_flags["stage2_ran"] = True
+        return {"stage1_cancelled": True, "stage2_ran": True}
+
+    async def _submit():
+        return te.submit_task(
+            project_id=pid,
+            mode="mode3_web",
+            target="http://example.com",
+            tool="test",
+            operation="Cancel Process Test",
+            runner=_runner,
+        )
+
+    tid = client.portal.call(_submit)
+
+    import time
+    for _ in range(50):
+        t = client.get(f"/api/tasks/{tid}").json()
+        if t.get("can_cancel_process") and t.get("pid"):
+            break
+        time.sleep(0.1)
+    assert client.get(f"/api/tasks/{tid}").json().get("can_cancel_process") is True
+
+    resp = client.post(f"/api/tasks/{tid}/cancel-process")
+    assert resp.status_code == 200
+    assert resp.json()["cancelled_process"] is True
+
+    for _ in range(50):
+        t = client.get(f"/api/tasks/{tid}").json()
+        if t["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.1)
+    final_task = client.get(f"/api/tasks/{tid}").json()
+    assert final_task["status"] == "completed", final_task
+    assert stage_flags["stage2_ran"] is True
+
+
+def test_live_stats_flags_and_no_premature_timeouts():
+    from app.adapters.nmap_adapter import build_service_enum_command, build_tcp_profile_command
+    from app.adapters.nuclei_adapter import build_safe_nuclei_command
+    from app.adapters.base import run_managed_subprocess
+
+    nmap_svc = build_service_enum_command("nmap", "example.com", [80], risk_level="medium")
+    assert "--stats-every" in nmap_svc and "5s" in nmap_svc
+    assert "--script-timeout" not in nmap_svc
+
+    nmap_tcp = build_tcp_profile_command("nmap", ["example.com"], risk_level="medium")
+    assert "--stats-every" in nmap_tcp
+
+    nuc_cmd = build_safe_nuclei_command("nuclei", "https://example.com", risk_level="medium")
+    assert "-stats" in nuc_cmd and "-sj" in nuc_cmd and "-si" in nuc_cmd
+
+    # Simulated Nuclei stderr JSONL stats update real RPS, progress, and matched findings hint
+    updates: list[dict] = []
+
+    class _FakeCtx:
+        def update(self, **kw):
+            updates.append(kw)
+        def log(self, msg, level="INFO"):
+            pass
+        def register_process(self, proc):
+            pass
+        def unregister_process(self, proc):
+            pass
+        def is_step_cancelled(self):
+            return False
+
+    import stat
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        fake_nuclei = Path(td) / "nuclei"
+        fake_nuclei.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('{\"duration\":\"0:00:03\",\"errors\":\"0\",\"hosts\":\"1\",\"matched\":\"2\",\"percent\":\"45\",\"requests\":\"50\",\"rps\":\"9\",\"templates\":\"100\",\"total\":\"110\"}\\n')\n"
+            "sys.stderr.flush()\n",
+            encoding="utf-8",
+        )
+        fake_nuclei.chmod(fake_nuclei.stat().st_mode | stat.S_IEXEC)
+        res = asyncio.run(run_managed_subprocess(_FakeCtx(), [str(fake_nuclei)], cwd=td, timeout_sec=None))
+    assert res.exit_code == 0
+    assert res.cancelled_by_user is False
+    assert any(u.get("current_rate") == 9.0 and u.get("progress") == 45.0 and u.get("live_findings_hint") == 2 for u in updates)

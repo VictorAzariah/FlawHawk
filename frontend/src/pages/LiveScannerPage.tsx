@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { HelpCircle, OctagonX, Pause, Play, RotateCcw, Square, Terminal } from 'lucide-react'
+import { HelpCircle, OctagonX, Pause, Play, RotateCcw, SkipForward, Square, Terminal } from 'lucide-react'
 import { api } from '../api/client'
 import { TaskStatusBadge } from '../components/Badges'
 import type { ScanTask } from '../types'
@@ -17,14 +17,24 @@ const PIPELINE_STAGES = [
   { key: 'findings', label: '10. Findings & Evidence', match: ['complete', 'consolidation'] },
 ]
 
+function formatDurationSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return m > 0 ? `${m}m ${rem}s` : `${rem}s`
+}
+
+function formatRate(rate?: number): string {
+  const v = Number(rate || 0)
+  if (!Number.isFinite(v) || v <= 0) return '0 req/s'
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, '')} req/s`
+}
+
 function formatElapsed(start?: string | null, end?: string | null): string {
   if (!start) return '0s'
   const s = new Date(start).getTime()
   const e = end ? new Date(end).getTime() : Date.now()
-  const sec = Math.max(0, Math.floor((e - s) / 1000))
-  const m = Math.floor(sec / 60)
-  const rem = sec % 60
-  return m > 0 ? `${m}m ${rem}s` : `${rem}s`
+  return formatDurationSec((e - s) / 1000)
 }
 
 function guessPrimaryTool(rawTool: string): string {
@@ -218,22 +228,48 @@ export function LiveScannerPage({
                     <span>Ports: <strong className="text-zinc-200">{t.ports_discovered}</strong></span>
                     <span>URLs: <strong className="text-zinc-200">{t.urls_discovered}</strong></span>
                     <span>Findings: <strong className="text-zinc-200">{t.findings_discovered}</strong></span>
-                    <span>Rate: <strong className="text-zinc-200">{t.current_rate} req/s</strong></span>
+                    <span>Rate: <strong className="text-zinc-200">{formatRate(t.current_rate)}</strong></span>
                     <span>Elapsed: <strong className="text-zinc-200">{formatElapsed(t.started_at, t.finished_at)}</strong></span>
+                    {isActive && t.active_tool && (
+                      <span>
+                        Step ({t.active_tool}):{' '}
+                        <strong className={(t.active_step_elapsed_sec || 0) >= 300 ? 'text-amber-300' : 'text-cyan-300'}>
+                          {formatDurationSec(t.active_step_elapsed_sec || 0)}
+                        </strong>
+                      </span>
+                    )}
+                    {isActive && (t.active_step_elapsed_sec || 0) >= 300 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/60 text-amber-200">
+                        Running &gt;5m &bull; cancel this process anytime
+                      </span>
+                    )}
                     {t.risk_level && <span>Risk: <strong className="uppercase text-cyan-300">{t.risk_level}</strong></span>}
                     {t.pid ? <span>PID: <strong className="font-mono text-zinc-200">{t.pid}</strong></span> : null}
                     {typeof t.memory_mb === 'number' && t.memory_mb > 0 && <span>RAM: <strong className="text-emerald-300">{t.memory_mb.toFixed(1)} MB</strong></span>}
                     {typeof t.cpu_percent === 'number' && t.cpu_percent > 0 && <span>CPU: <strong className="text-amber-300">{t.cpu_percent.toFixed(1)}%</strong></span>}
                   </div>
                   {isActive ? (
-                    <div className="flex gap-1.5" onClick={(e) => e.stopPropagation()}>
+                    <div className="flex flex-wrap gap-1.5" onClick={(e) => e.stopPropagation()}>
                       {t.status === 'paused' ? (
                         <button onClick={() => api.resumeTask(t.id).then(refresh)} className="px-2 py-1 rounded bg-emerald-800 text-white">Resume</button>
                       ) : (
                         <button onClick={() => api.pauseTask(t.id).then(refresh)} className="px-2 py-1 rounded bg-amber-800 text-white">Pause</button>
                       )}
-                      <button onClick={() => api.cancelTask(t.id).then(refresh)} className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-800 text-white">
-                        <Square className="w-2.5 h-2.5" /> Cancel
+                      {Boolean(t.can_cancel_process) && (
+                        <button
+                          onClick={() => api.cancelTaskProcess(t.id).then(refresh).catch((err) => setActionError(err instanceof Error ? err.message : 'Failed to cancel process'))}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-orange-700 hover:bg-orange-600 text-white"
+                          title={`Cancel only the currently running process (${t.active_tool || 'active step'}) and continue to the next stage`}
+                        >
+                          <SkipForward className="w-2.5 h-2.5" /> Cancel Process
+                        </button>
+                      )}
+                      <button
+                        onClick={() => api.cancelTask(t.id).then(refresh)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-800 text-white"
+                        title="Cancel the entire scan task"
+                      >
+                        <Square className="w-2.5 h-2.5" /> Cancel Task
                       </button>
                     </div>
                   ) : (

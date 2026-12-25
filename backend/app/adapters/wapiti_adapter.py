@@ -74,7 +74,7 @@ def build_safe_wapiti_command(
 ) -> List[str]:
     r_lvl = (risk_level or "medium").lower().strip()
     mods = select_wapiti_modules(modules, approve_intrusive=approve_intrusive, risk_level=r_lvl)
-    eff_time = max_scan_time_sec if max_scan_time_sec is not None else (90 if r_lvl == "low" else 240)
+    eff_time = max_scan_time_sec if max_scan_time_sec is not None else (90 if r_lvl == "low" else None)
     safe_scope = scope if scope in ("url", "page", "folder", "subdomain", "domain") else "folder"
     args = [
         wapiti_bin,
@@ -84,8 +84,10 @@ def build_safe_wapiti_command(
         ",".join(mods),
         "--scope",
         safe_scope,
-        "--max-scan-time",
-        str(max(15, min(int(eff_time), 300))),
+    ]
+    if eff_time is not None and int(eff_time) > 0:
+        args.extend(["--max-scan-time", str(max(15, int(eff_time)))])
+    args.extend([
         "--max-links-per-page",
         "25",
         "--max-files-per-dir",
@@ -99,7 +101,7 @@ def build_safe_wapiti_command(
         "json",
         "-o",
         output_json,
-    ]
+    ])
     if proxy_url:
         args.extend(["-p", proxy_url])
     if extra_args:
@@ -179,7 +181,7 @@ class WapitiAdapter:
         approve_intrusive: bool = False,
         risk_level: str = "medium",
         proxy_url: str = "",
-        timeout_sec: float = 300.0,
+        timeout_sec: Optional[float] = None,
         extra_args: Optional[List[str]] = None,
     ) -> tuple[ExecutionResult, List[Dict[str, Any]]]:
         if not self.binary:

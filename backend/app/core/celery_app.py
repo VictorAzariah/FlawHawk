@@ -66,8 +66,9 @@ def celery_web_assessment(project_id: str, urls: list[str]) -> Dict[str, Any]:
     return {"project_id": project_id, "results": results}
 
 
-@celery_app.task(name="flawhawk.network.run_nmap_scan")
+@celery_app.task(bind=True, name="flawhawk.network.run_nmap_scan")
 def celery_nmap_scan(
+    self,
     scan_kind: str,
     target_ip: str,
     *,
@@ -83,26 +84,30 @@ def celery_nmap_scan(
         build_tcp_profile_command,
         build_udp_important_command,
     )
+    from app.core.worker_bridge import RemoteTaskContext, clear_cancel_step
 
+    task_id = str(getattr(self.request, "id", "") or "")
+    rctx = RemoteTaskContext(task_id, f"nmap ({scan_kind})")
     nmap = NmapAdapter()
     if not nmap.is_available():
         return {"installed": False, "error": "Nmap not installed in network worker.", "hosts": []}
 
     if scan_kind == "tcp":
         args = build_tcp_profile_command(nmap.binary, [target_ip], profile=profile, rate_pps=rate_pps, risk_level=risk_level)  # type: ignore[arg-type]
-        timeout_sec = 1800.0
     elif scan_kind == "udp":
         args = build_udp_important_command(nmap.binary, [target_ip], udp_ports=udp_ports, rate_pps=min(rate_pps, 10.0))  # type: ignore[arg-type]
-        timeout_sec = 600.0
     elif scan_kind == "service":
         args = build_service_enum_command(nmap.binary, target_ip, ports or [], rate_pps=min(rate_pps, 25.0), risk_level=risk_level)  # type: ignore[arg-type]
-        timeout_sec = 900.0
     else:
         raise ValueError(f"Unsupported nmap scan_kind: {scan_kind}")
 
-    res, hosts = asyncio.run(nmap.run_scan(None, args, timeout_sec=timeout_sec))
+    try:
+        res, hosts = asyncio.run(nmap.run_scan(rctx, args, timeout_sec=None))  # type: ignore[arg-type]
+    finally:
+        clear_cancel_step(task_id)
     return {
         "installed": True,
+        "cancelled_by_user": bool(res.cancelled_by_user),
         "exit_code": res.exit_code,
         "tool_version": res.tool_version,
         "command_str": res.command_str,
@@ -207,192 +212,210 @@ def celery_cloud_prowler(
     }
 
 
-@celery_app.task(name="flawhawk.web.exec_tool")
-def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | None = None) -> Dict[str, Any]:
-    """Execute approved web/API/recon CLI adapters inside Docker worker-web."""
+@celery_app.task(bind=True, name="flawhawk.web.exec_tool")
+def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, Any] | None = None) -> Dict[str, Any]:
+    """Execute approved web/API/recon CLI adapters inside Docker worker-web with live telemetry & cancel support."""
+    from app.core.worker_bridge import RemoteTaskContext, clear_cancel_step
+
     kw = dict(kwargs or {})
-    if tool_name == "nuclei":
-        from app.adapters.nuclei_adapter import NucleiAdapter
+    task_id = str(getattr(self.request, "id", "") or "")
+    rctx = RemoteTaskContext(task_id, tool_name)
+    try:
+        if tool_name == "nuclei":
+            from app.adapters.nuclei_adapter import NucleiAdapter
 
-        ad = NucleiAdapter()
-        if not ad.is_available():
-            return {"installed": False, "findings": []}
-        raw_rl = kw.get("rate_limit_rps")
-        res, nf = asyncio.run(
-            ad.scan_target(
-                None,
-                target,
-                rate_limit_rps=float(raw_rl) if raw_rl is not None else None,
-                risk_level=str(kw.get("risk_level", "medium")),
-                timeout_sec=float(kw.get("timeout_sec", 900.0)),
-                extra_args=kw.get("extra_args"),
+            ad = NucleiAdapter()
+            if not ad.is_available():
+                return {"installed": False, "findings": []}
+            raw_rl = kw.get("rate_limit_rps")
+            raw_to = kw.get("timeout_sec")
+            res, nf = asyncio.run(
+                ad.scan_target(
+                    rctx,  # type: ignore[arg-type]
+                    target,
+                    rate_limit_rps=float(raw_rl) if raw_rl is not None else None,
+                    risk_level=str(kw.get("risk_level", "medium")),
+                    timeout_sec=float(raw_to) if raw_to else None,
+                    extra_args=kw.get("extra_args"),
+                )
             )
-        )
-        return {
-            "installed": True,
-            "exit_code": res.exit_code,
-            "tool_version": res.tool_version,
-            "command_str": res.command_str,
-            "stderr": (res.stderr or "")[-300:],
-            "findings": [f.__dict__ for f in nf],
-        }
+            return {
+                "installed": True,
+                "cancelled_by_user": bool(res.cancelled_by_user),
+                "exit_code": res.exit_code,
+                "tool_version": res.tool_version,
+                "command_str": res.command_str,
+                "stderr": (res.stderr or "")[-300:],
+                "findings": [f.__dict__ for f in nf],
+            }
 
-    if tool_name == "nuclei_cve":
-        from app.adapters.nuclei_adapter import NucleiAdapter
+        if tool_name == "nuclei_cve":
+            from app.adapters.nuclei_adapter import NucleiAdapter
 
-        ad = NucleiAdapter()
-        if not ad.is_available():
-            return {"installed": False, "findings": []}
-        res, nf = asyncio.run(ad.scan_specific_cve(None, target, str(kw.get("cve_ids", ""))))
-        return {
-            "installed": True,
-            "exit_code": res.exit_code,
-            "tool_version": res.tool_version,
-            "command_str": res.command_str,
-            "findings": [f.__dict__ for f in nf],
-        }
+            ad = NucleiAdapter()
+            if not ad.is_available():
+                return {"installed": False, "findings": []}
+            res, nf = asyncio.run(ad.scan_specific_cve(rctx, target, str(kw.get("cve_ids", "")), timeout_sec=None))  # type: ignore[arg-type]
+            return {
+                "installed": True,
+                "cancelled_by_user": bool(res.cancelled_by_user),
+                "exit_code": res.exit_code,
+                "tool_version": res.tool_version,
+                "command_str": res.command_str,
+                "findings": [f.__dict__ for f in nf],
+            }
 
-    if tool_name == "katana":
-        from app.adapters.katana_adapter import KatanaAdapter
-        from app.core.rate_limiter import HostRateGovernor
+        if tool_name == "katana":
+            from app.adapters.katana_adapter import KatanaAdapter
+            from app.core.rate_limiter import HostRateGovernor
 
-        ad = KatanaAdapter()
-        if not ad.is_available():
-            return {"installed": False, "tool_used": "missing"}
-        out = asyncio.run(
-            ad.crawl(
-                None,
-                HostRateGovernor(global_rps=2.0),
-                target,
-                depth=int(kw.get("depth", 2)),
-                rate_limit_rps=float(kw.get("rate_limit_rps", 2.0)),
-                extra_args=kw.get("extra_args"),
+            ad = KatanaAdapter()
+            if not ad.is_available():
+                return {"installed": False, "tool_used": "missing"}
+            out = asyncio.run(
+                ad.crawl(
+                    rctx,  # type: ignore[arg-type]
+                    HostRateGovernor(global_rps=2.0),
+                    target,
+                    depth=int(kw.get("depth", 2)),
+                    rate_limit_rps=float(kw.get("rate_limit_rps", 2.0)),
+                    timeout_sec=None,
+                    extra_args=kw.get("extra_args"),
+                )
             )
-        )
-        ex = out.pop("execution", None)
-        out["installed"] = True
-        if ex:
-            out["execution_meta"] = {"tool_version": ex.tool_version, "command_str": ex.command_str, "exit_code": ex.exit_code}
-        return out
+            ex = out.pop("execution", None)
+            out["installed"] = True
+            if ex:
+                out["cancelled_by_user"] = bool(ex.cancelled_by_user)
+                out["execution_meta"] = {"tool_version": ex.tool_version, "command_str": ex.command_str, "exit_code": ex.exit_code}
+            return out
 
-    if tool_name == "wapiti":
-        from app.adapters.wapiti_adapter import WapitiAdapter
+        if tool_name == "wapiti":
+            from app.adapters.wapiti_adapter import WapitiAdapter
 
-        ad = WapitiAdapter()
-        if not ad.is_available():
-            return {"installed": False, "findings": []}
-        res, wf = asyncio.run(
-            ad.scan_target(
-                None,
-                target,
-                modules=kw.get("modules"),
-                approve_intrusive=bool(kw.get("approve_intrusive", False)),
-                risk_level=str(kw.get("risk_level", "medium")),
-                extra_args=kw.get("extra_args"),
+            ad = WapitiAdapter()
+            if not ad.is_available():
+                return {"installed": False, "findings": []}
+            res, wf = asyncio.run(
+                ad.scan_target(
+                    rctx,  # type: ignore[arg-type]
+                    target,
+                    modules=kw.get("modules"),
+                    approve_intrusive=bool(kw.get("approve_intrusive", False)),
+                    risk_level=str(kw.get("risk_level", "medium")),
+                    timeout_sec=None,
+                    extra_args=kw.get("extra_args"),
+                )
             )
-        )
-        return {
-            "installed": True,
-            "exit_code": res.exit_code,
-            "tool_version": res.tool_version,
-            "command_str": res.command_str,
-            "stderr": (res.stderr or "")[-300:],
-            "findings": wf,
-        }
+            return {
+                "installed": True,
+                "cancelled_by_user": bool(res.cancelled_by_user),
+                "exit_code": res.exit_code,
+                "tool_version": res.tool_version,
+                "command_str": res.command_str,
+                "stderr": (res.stderr or "")[-300:],
+                "findings": wf,
+            }
 
-    if tool_name == "arjun":
-        from app.adapters.additional_tools import _find, run_arjun_discovery
+        if tool_name == "arjun":
+            from app.adapters.additional_tools import _find, run_arjun_discovery
 
-        bin_p = _find(["arjun"])
-        if not bin_p:
-            return {"installed": False, "parameters": []}
-        out = asyncio.run(
-            run_arjun_discovery(
-                None,
-                bin_p,
-                target,
-                rate_limit_rps=float(kw.get("rate_limit_rps", 3.0)),
-                timeout_sec=float(kw.get("timeout_sec", 90.0)),
+            bin_p = _find(["arjun"])
+            if not bin_p:
+                return {"installed": False, "parameters": []}
+            raw_to = kw.get("timeout_sec")
+            out = asyncio.run(
+                run_arjun_discovery(
+                    rctx,  # type: ignore[arg-type]
+                    bin_p,
+                    target,
+                    rate_limit_rps=float(kw.get("rate_limit_rps", 3.0)),
+                    timeout_sec=float(raw_to) if raw_to else None,
+                )
             )
-        )
-        ex = out["execution"]
-        return {
-            "installed": True,
-            "exit_code": ex.exit_code,
-            "tool_version": ex.tool_version,
-            "command_str": ex.command_str,
-            "parameters": out["parameters"],
-        }
+            ex = out["execution"]
+            return {
+                "installed": True,
+                "cancelled_by_user": bool(ex.cancelled_by_user),
+                "exit_code": ex.exit_code,
+                "tool_version": ex.tool_version,
+                "command_str": ex.command_str,
+                "parameters": out["parameters"],
+            }
 
-    if tool_name == "nikto":
-        from app.adapters.additional_tools import _find, run_nikto_safe
+        if tool_name == "nikto":
+            from app.adapters.additional_tools import _find, run_nikto_safe
 
-        bin_p = _find(["nikto"])
-        if not bin_p:
-            return {"installed": False, "findings": []}
-        res, nf = asyncio.run(
-            run_nikto_safe(
-                None,
-                bin_p,
-                target,
-                risk_level=str(kw.get("risk_level", "medium")),
-                timeout_sec=float(kw.get("timeout_sec", 360.0)),
+            bin_p = _find(["nikto"])
+            if not bin_p:
+                return {"installed": False, "findings": []}
+            raw_to = kw.get("timeout_sec")
+            res, nf = asyncio.run(
+                run_nikto_safe(
+                    rctx,  # type: ignore[arg-type]
+                    bin_p,
+                    target,
+                    risk_level=str(kw.get("risk_level", "medium")),
+                    timeout_sec=float(raw_to) if raw_to else None,
+                )
             )
-        )
-        return {
-            "installed": True,
-            "exit_code": res.exit_code,
-            "tool_version": res.tool_version,
-            "command_str": res.command_str,
-            "findings": nf,
-        }
+            return {
+                "installed": True,
+                "cancelled_by_user": bool(res.cancelled_by_user),
+                "exit_code": res.exit_code,
+                "tool_version": res.tool_version,
+                "command_str": res.command_str,
+                "findings": nf,
+            }
 
-    if tool_name == "whatweb":
-        from app.adapters.additional_tools import _find, run_whatweb_fingerprint
+        if tool_name == "whatweb":
+            from app.adapters.additional_tools import _find, run_whatweb_fingerprint
 
-        b = _find(["whatweb"])
-        if not b:
-            return {"installed": False, "tech": []}
-        res, tech = asyncio.run(run_whatweb_fingerprint(None, b, target))
-        return {"installed": True, "exit_code": res.exit_code, "tech": tech}
+            b = _find(["whatweb"])
+            if not b:
+                return {"installed": False, "tech": []}
+            res, tech = asyncio.run(run_whatweb_fingerprint(rctx, b, target))  # type: ignore[arg-type]
+            return {"installed": True, "cancelled_by_user": bool(res.cancelled_by_user), "exit_code": res.exit_code, "tech": tech}
 
-    if tool_name == "subfinder":
-        from app.adapters.additional_tools import _find, run_subfinder_passive
+        if tool_name == "subfinder":
+            from app.adapters.additional_tools import _find, run_subfinder_passive
 
-        b = _find(["subfinder"])
-        if not b:
-            return {"installed": False, "subdomains": []}
-        res, subs = asyncio.run(run_subfinder_passive(None, b, target))
-        return {"installed": True, "exit_code": res.exit_code, "tool_version": res.tool_version, "command_str": res.command_str, "subdomains": subs}
+            b = _find(["subfinder"])
+            if not b:
+                return {"installed": False, "subdomains": []}
+            res, subs = asyncio.run(run_subfinder_passive(rctx, b, target))  # type: ignore[arg-type]
+            return {"installed": True, "cancelled_by_user": bool(res.cancelled_by_user), "exit_code": res.exit_code, "tool_version": res.tool_version, "command_str": res.command_str, "subdomains": subs}
 
-    if tool_name == "dnsx":
-        from app.adapters.additional_tools import _find, run_dnsx_records
+        if tool_name == "dnsx":
+            from app.adapters.additional_tools import _find, run_dnsx_records
 
-        b = _find(["dnsx"])
-        if not b:
-            return {"installed": False, "records": []}
-        res, recs = asyncio.run(run_dnsx_records(None, b, target))
-        return {"installed": True, "exit_code": res.exit_code, "tool_version": res.tool_version, "command_str": res.command_str, "records": recs}
+            b = _find(["dnsx"])
+            if not b:
+                return {"installed": False, "records": []}
+            res, recs = asyncio.run(run_dnsx_records(rctx, b, target))  # type: ignore[arg-type]
+            return {"installed": True, "cancelled_by_user": bool(res.cancelled_by_user), "exit_code": res.exit_code, "tool_version": res.tool_version, "command_str": res.command_str, "records": recs}
 
-    if tool_name == "sqlmap":
-        from app.adapters.sqli_adapter import SQLiAssessmentAdapter
+        if tool_name == "sqlmap":
+            from app.adapters.sqli_adapter import SQLiAssessmentAdapter
 
-        ad = SQLiAssessmentAdapter()
-        if not ad.sqlmap_bin:
-            return {"installed": False, "findings": []}
-        res = asyncio.run(
-            ad.assess_target(
-                None,
-                target,
-                parameter=str(kw.get("parameter", "")),
-                preferred_engine="sqlmap",
-                allow_fallback=bool(kw.get("allow_fallback", True)),
+            ad = SQLiAssessmentAdapter()
+            if not ad.sqlmap_bin:
+                return {"installed": False, "findings": []}
+            res = asyncio.run(
+                ad.assess_target(
+                    rctx,  # type: ignore[arg-type]
+                    target,
+                    parameter=str(kw.get("parameter", "")),
+                    preferred_engine="sqlmap",
+                    allow_fallback=bool(kw.get("allow_fallback", True)),
+                )
             )
-        )
-        res["findings"] = [f.__dict__ if hasattr(f, "__dict__") else f for f in (res.get("findings") or [])]
-        return {"installed": True, **res}
+            res["findings"] = [f.__dict__ if hasattr(f, "__dict__") else f for f in (res.get("findings") or [])]
+            return {"installed": True, **res}
 
-    raise ValueError(f"Unsupported worker-web tool: {tool_name}")
+        raise ValueError(f"Unsupported worker-web tool: {tool_name}")
+    finally:
+        clear_cancel_step(task_id)
 
 
 @celery_app.task(name="flawhawk.network.exec_probe")

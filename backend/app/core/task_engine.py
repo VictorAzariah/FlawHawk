@@ -15,6 +15,7 @@ from app.config import LOGS_DIR, ensure_data_directories
 from app.core.database import Database, row_to_dict, rows_to_dicts, utcnow_iso
 from app.core.rate_limiter import HostRateGovernor
 from app.core.security import redact_secrets
+from app.core.worker_bridge import set_cancel_step
 
 
 @dataclass
@@ -25,9 +26,48 @@ class TaskContext:
     engine: "TaskEngine"
     pause_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancelled: bool = False
+    step_cancelled: bool = False
+    active_tool: str = ""
+    active_celery_task_id: str = ""
+    active_step_started_at: str = ""
 
     def __post_init__(self) -> None:
         self.pause_event.set()
+
+    def begin_step(self, tool_name: str, celery_task_id: str = "") -> None:
+        self.step_cancelled = False
+        self.active_tool = tool_name
+        self.active_celery_task_id = celery_task_id
+        self.active_step_started_at = utcnow_iso()
+        self.engine._emit({
+            "type": "task_updated",
+            "task_id": self.task_id,
+            "updates": {
+                "active_tool": tool_name,
+                "active_remote_task_id": celery_task_id,
+                "active_step_started_at": self.active_step_started_at,
+                "can_cancel_process": True,
+            },
+        })
+
+    def end_step(self) -> None:
+        self.active_tool = ""
+        self.active_celery_task_id = ""
+        self.active_step_started_at = ""
+        self.step_cancelled = False
+        self.engine._emit({
+            "type": "task_updated",
+            "task_id": self.task_id,
+            "updates": {
+                "active_tool": "",
+                "active_remote_task_id": "",
+                "active_step_started_at": "",
+                "can_cancel_process": False,
+            },
+        })
+
+    def is_step_cancelled(self) -> bool:
+        return bool(self.step_cancelled or self.cancelled or self.engine.emergency_stopped)
 
     async def checkpoint(self, state_data: Optional[Dict[str, Any]] = None) -> None:
         """Honor pause, cancellation, memory pressure, and optionally persist checkpoint state."""
@@ -367,12 +407,15 @@ class TaskEngine:
                 total_cpu = cur.cpu_percent(interval=None)
             except psutil.Error:
                 pass
-        self.update_task_fields(
-            task_id,
-            pid=lead_pid,
-            memory_mb=round(total_rss, 2),
-            cpu_percent=round(total_cpu, 2),
-        )
+        upd_tel: Dict[str, Any] = {
+            "pid": lead_pid,
+            "memory_mb": round(total_rss, 2),
+            "cpu_percent": round(total_cpu, 2),
+        }
+        ctx = self._contexts.get(task_id)
+        if ctx is not None and not ctx.active_celery_task_id:
+            upd_tel["current_rate"] = round(self.rate_governor.current_observed_rps(), 2)
+        self.update_task_fields(task_id, **upd_tel)
 
     async def _terminate_task_processes(self, task_id: str) -> None:
         procs = list(self._processes.get(task_id, []))
@@ -397,11 +440,38 @@ class TaskEngine:
         self.append_log(task_id, "Task resumed by user.")
         return True
 
+    async def cancel_current_process(self, task_id: str) -> Dict[str, Any]:
+        """Cancel ONLY the currently running tool/subprocess and let the parent task continue to the next stage."""
+        ctx = self._contexts.get(task_id)
+        if not ctx:
+            return {"task_id": task_id, "cancelled_process": False, "detail": "Task is not actively running."}
+        tool_label = ctx.active_tool or "active subprocess"
+        remote_id = ctx.active_celery_task_id
+        ctx.step_cancelled = True
+        ctx.pause_event.set()
+        remote_signalled = set_cancel_step(remote_id) if remote_id else False
+        await self._terminate_task_processes(task_id)
+        self.append_log(
+            task_id,
+            f"User requested cancel for active process ({tool_label}); stopping only this process and continuing to next stage.",
+            level="WARN",
+        )
+        return {
+            "task_id": task_id,
+            "cancelled_process": True,
+            "tool": tool_label,
+            "remote_task_id": remote_id,
+            "remote_signalled": remote_signalled,
+        }
+
     async def cancel_task(self, task_id: str) -> bool:
         ctx = self._contexts.get(task_id)
         if ctx:
             ctx.cancelled = True
+            ctx.step_cancelled = True
             ctx.pause_event.set()
+            if ctx.active_celery_task_id:
+                set_cancel_step(ctx.active_celery_task_id)
         await self._terminate_task_processes(task_id)
         atask = self._asyncio_tasks.get(task_id)
         if atask and not atask.done():
@@ -472,9 +542,36 @@ class TaskEngine:
         self._emit({"type": "emergency_stop", "stopped_count": len(task_ids)})
         return len(task_ids)
 
+    def _enrich_task_runtime(self, row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not row:
+            return row
+        tid = str(row.get("id") or "")
+        ctx = self._contexts.get(tid)
+        if ctx:
+            row["active_tool"] = ctx.active_tool or ""
+            row["active_remote_task_id"] = ctx.active_celery_task_id or ""
+            row["active_step_started_at"] = ctx.active_step_started_at or ""
+            elapsed_sec = 0
+            if ctx.active_step_started_at:
+                try:
+                    from datetime import datetime, timezone
+                    st = datetime.fromisoformat(ctx.active_step_started_at.replace("Z", "+00:00"))
+                    elapsed_sec = max(0, int((datetime.now(timezone.utc) - st).total_seconds()))
+                except Exception:
+                    elapsed_sec = 0
+            row["active_step_elapsed_sec"] = elapsed_sec
+            row["can_cancel_process"] = bool(ctx.active_tool or ctx.active_celery_task_id or self._processes.get(tid))
+        else:
+            row["active_tool"] = ""
+            row["active_remote_task_id"] = ""
+            row["active_step_started_at"] = ""
+            row["active_step_elapsed_sec"] = 0
+            row["can_cancel_process"] = False
+        return row
+
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self.db.connection() as conn:
-            return row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            return self._enrich_task_runtime(row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()))
 
     def list_tasks(self, project_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         with self.db.connection() as conn:
@@ -488,7 +585,7 @@ class TaskEngine:
                     "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
-        return rows_to_dicts(rows)
+        return [self._enrich_task_runtime(r) for r in rows_to_dicts(rows)]  # type: ignore[misc]
 
     def get_task_logs(self, task_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         with self.db.connection() as conn:

@@ -163,6 +163,8 @@ export const api = {
   pauseTask: (id: string) => request(`/api/tasks/${id}/pause`, { method: 'POST' }),
   resumeTask: (id: string) => request(`/api/tasks/${id}/resume`, { method: 'POST' }),
   cancelTask: (id: string) => request(`/api/tasks/${id}/cancel`, { method: 'POST' }),
+  cancelTaskProcess: (id: string) =>
+    request<{ task_id: string; cancelled_process: boolean; tool?: string; detail?: string }>(`/api/tasks/${id}/cancel-process`, { method: 'POST' }),
   restartTask: (id: string) =>
     request<{ restarted_from: string; mode: string; new_task_id: string; run_id: string; task_ids: string[] }>(`/api/tasks/${id}/restart`, {
       method: 'POST',

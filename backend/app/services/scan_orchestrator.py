@@ -41,6 +41,7 @@ from app.core.risk_profiles import get_risk_profile, validate_cve_ids, validate_
 from app.core.scope_engine import ScopeEngine
 from app.core.security import SecretVault
 from app.core.task_engine import TaskContext, TaskEngine
+from app.core.worker_bridge import drain_worker_logs, read_worker_telemetry, set_cancel_step
 from app.models.schemas import (
     ApiAssessmentRequest,
     AuthPostureRequest,
@@ -119,6 +120,129 @@ class ScanOrchestrator:
     def _get_custom_tool_paths(self) -> Dict[str, str]:
         return dict(self._get_global_settings().get("tool_paths") or {})
 
+    async def _dispatch_remote_celery(
+        self,
+        ctx: TaskContext,
+        celery_task: Any,
+        *,
+        args: tuple[Any, ...],
+        kwargs: Optional[Dict[str, Any]] = None,
+        queue: str,
+        tool_label: str,
+        project_id: str = "",
+        run_id: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Dispatch a Celery worker task and poll cooperatively with NO premature timeout:
+          - Streams real worker logs & telemetry (RPS, %, PID, live ports/URLs/findings)
+          - Honors per-process `Cancel Process` without aborting the parent assessment
+          - Honors full task `Cancel` / `Emergency Stop` and kills the remote subprocess cleanly
+        """
+        async_res = celery_task.apply_async(args=args, kwargs=kwargs or {}, queue=queue)
+        remote_id = str(async_res.id or "")
+        ctx.begin_step(tool_label, celery_task_id=remote_id)
+        log_off = 0
+        started = time.monotonic()
+        last_hb = started
+        base_ports = 0
+        try:
+            cur_t = self.task_engine.get_task(ctx.task_id)
+            if cur_t:
+                base_ports = int(cur_t.get("ports_discovered") or 0)
+            while True:
+                if ctx.cancelled or self.task_engine.emergency_stopped:
+                    set_cancel_step(remote_id)
+                    raise asyncio.CancelledError("Task cancelled during remote worker execution.")
+                if ctx.step_cancelled:
+                    set_cancel_step(remote_id)
+                    # Give worker up to 8s to terminate child process cleanly and return
+                    for _ in range(16):
+                        if await asyncio.to_thread(async_res.ready):
+                            break
+                        await asyncio.sleep(0.5)
+                    return {"installed": True, "cancelled_by_user": True, "exit_code": -15}
+                while not ctx.pause_event.is_set() or self.task_engine.global_paused:
+                    if ctx.cancelled or self.task_engine.emergency_stopped:
+                        set_cancel_step(remote_id)
+                        raise asyncio.CancelledError("Task cancelled while paused.")
+                    await asyncio.sleep(0.5)
+
+                new_logs, log_off = await asyncio.to_thread(drain_worker_logs, remote_id, log_off)
+                for entry in new_logs:
+                    ctx.log(entry["message"], level=entry["level"])
+
+                tel = await asyncio.to_thread(read_worker_telemetry, remote_id)
+                if tel:
+                    upd: Dict[str, Any] = {}
+                    for k in ("pid", "current_rate", "progress", "progress_indeterminate", "executed_command", "tool_version"):
+                        if k in tel and tel[k] is not None:
+                            upd[k] = tel[k]
+                    if tel.get("live_ports_hint"):
+                        upd["ports_discovered"] = max(base_ports, int(tel["live_ports_hint"]))
+                    if upd:
+                        ctx.update(**upd)
+                    if project_id and run_id:
+                        self._sync_run_metrics(
+                            ctx,
+                            project_id,
+                            run_id,
+                            extra_urls=int(tel.get("live_urls_hint") or 0),
+                            extra_findings=int(tel.get("live_findings_hint") or 0),
+                        )
+
+                if await asyncio.to_thread(async_res.ready):
+                    # Drain any trailing logs/telemetry before returning
+                    tail_logs, log_off = await asyncio.to_thread(drain_worker_logs, remote_id, log_off)
+                    for entry in tail_logs:
+                        ctx.log(entry["message"], level=entry["level"])
+                    res_data = await asyncio.to_thread(async_res.get, timeout=15)
+                    return dict(res_data or {})
+
+                now = time.monotonic()
+                if now - last_hb >= 120.0:
+                    last_hb = now
+                    mins = int((now - started) // 60)
+                    ctx.log(f"[HEARTBEAT] '{tool_label}' still running ({mins}m elapsed). You can click 'Cancel Process' anytime to skip this step.")
+                await asyncio.sleep(1.0)
+        finally:
+            ctx.end_step()
+            ctx.update(progress=None, progress_indeterminate=1)
+
+    def _sync_run_metrics(
+        self,
+        ctx: Optional[TaskContext],
+        project_id: str,
+        run_id: str,
+        *,
+        ports_discovered: Optional[int] = None,
+        extra_urls: int = 0,
+        extra_findings: int = 0,
+        include_rate: bool = False,
+    ) -> None:
+        if not ctx or not project_id or not run_id:
+            return
+        try:
+            with self.db.connection() as conn:
+                f_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM findings WHERE project_id = ? AND assessment_run_id = ?",
+                    (project_id, run_id),
+                ).fetchone()
+                u_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM discovered_endpoints WHERE project_id = ? AND assessment_run_id = ?",
+                    (project_id, run_id),
+                ).fetchone()
+            upd: Dict[str, Any] = {
+                "findings_discovered": int(f_row["c"] if f_row else 0) + max(0, extra_findings),
+                "urls_discovered": int(u_row["c"] if u_row else 0) + max(0, extra_urls),
+            }
+            if ports_discovered is not None:
+                upd["ports_discovered"] = max(0, int(ports_discovered))
+            if include_rate:
+                upd["current_rate"] = round(self.rate_governor.current_observed_rps(), 2)
+            ctx.update(**upd)
+        except Exception:
+            pass
+
     async def _run_nmap_phase(
         self,
         ctx: TaskContext,
@@ -130,11 +254,13 @@ class ScanOrchestrator:
         rate_pps: float = 10.0,
         ports: Optional[List[int]] = None,
         udp_ports: Optional[List[int]] = None,
-        timeout_sec: float = 1800.0,
+        timeout_sec: Optional[float] = None,
         risk_level: str = "medium",
         custom_nmap_args: Optional[List[str]] = None,
+        project_id: str = "",
+        run_id: str = "",
     ) -> Optional[tuple[ExecutionResult, List[NmapHostResult]]]:
-        """Run Nmap locally or offload to Docker worker-network via Celery when running distributed."""
+        """Run Nmap locally or offload to Docker worker-network via Celery with live telemetry & cancel control."""
         from app.adapters.nmap_adapter import validate_nmap_args
         prof = get_risk_profile(risk_level)
         eff_rate = max(rate_pps, prof.nmap_rate_pps) if risk_level != "low" else rate_pps
@@ -148,20 +274,30 @@ class ScanOrchestrator:
                 args = build_service_enum_command(nmap.binary, target_ip, ports or [], rate_pps=min(eff_rate, 25.0), risk_level=risk_level)  # type: ignore[arg-type]
                 if safe_extra:
                     args = validate_nmap_args(args[:-1] + safe_extra + [args[-1]])
-            return await nmap.run_scan(ctx, args, timeout_sec=timeout_sec)
+            ctx.begin_step(f"nmap ({scan_kind})")
+            try:
+                return await nmap.run_scan(ctx, args, timeout_sec=None)
+            finally:
+                ctx.end_step()
 
         if REDIS_URL:
             try:
                 from app.core.celery_app import celery_nmap_scan
 
                 ctx.log(f"Dispatching Nmap ({scan_kind}, risk={risk_level}) scan for {target_ip} to worker-network queue.")
-                remote = await asyncio.to_thread(
-                    lambda: celery_nmap_scan.apply_async(
-                        args=(scan_kind, target_ip),
-                        kwargs={"profile": profile, "rate_pps": eff_rate, "ports": ports, "udp_ports": udp_ports, "risk_level": risk_level},
-                        queue="network",
-                    ).get(timeout=timeout_sec)
+                remote = await self._dispatch_remote_celery(
+                    ctx,
+                    celery_nmap_scan,
+                    args=(scan_kind, target_ip),
+                    kwargs={"profile": profile, "rate_pps": eff_rate, "ports": ports, "udp_ports": udp_ports, "risk_level": risk_level},
+                    queue="network",
+                    tool_label=f"nmap ({scan_kind})",
+                    project_id=project_id,
+                    run_id=run_id,
                 )
+                if remote.get("cancelled_by_user"):
+                    ctx.log(f"Nmap ({scan_kind}) skipped by user; continuing remaining assessment stages.", level="WARN")
+                    return None
                 if not remote.get("installed"):
                     ctx.log(str(remote.get("error") or "worker-network Nmap unavailable."), level="WARN")
                     return None
@@ -181,8 +317,11 @@ class ScanOrchestrator:
                     exit_code=int(remote.get("exit_code", 0)),
                     stdout="",
                     stderr="",
+                    cancelled_by_user=bool(remote.get("cancelled_by_user", False)),
                 )
                 return exec_res, hosts
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 ctx.log(f"worker-network Nmap dispatch failed ({exc}); continuing with built-in probes.", level="WARN")
                 return None
@@ -238,13 +377,18 @@ class ScanOrchestrator:
                 else:
                     from app.core.celery_app import celery_web_exec_tool
                     ctx.log(f"Dispatching Nuclei specific CVE ({','.join(cves)}) on {tgt} to worker-web queue.")
-                    rem = await asyncio.to_thread(
-                        lambda: celery_web_exec_tool.apply_async(
-                            args=("nuclei_cve", tgt),
-                            kwargs={"kwargs": {"cve_ids": ",".join(cves)}},
-                            queue="web",
-                        ).get(timeout=180)
+                    rem = await self._dispatch_remote_celery(
+                        ctx,
+                        celery_web_exec_tool,
+                        args=("nuclei_cve", tgt),
+                        kwargs={"kwargs": {"cve_ids": ",".join(cves)}},
+                        queue="web",
+                        tool_label="nuclei_cve",
+                        project_id=project_id,
+                        run_id=run_id,
                     )
+                    if rem.get("cancelled_by_user"):
+                        continue
                     if not rem.get("installed"):
                         ctx.log("worker-web Nuclei unavailable.", level="WARN")
                         continue
@@ -846,6 +990,17 @@ class ScanOrchestrator:
             url=url,
             metadata={"technologies": all_tech, "tls": web_res["tls"], "status_code": web_res["status_code"]},
         )
+        self._record_discovered_endpoint(
+            project_id=project_id, run_id=run_id, url=url, method="GET",
+            source="web_assessor", status_code=web_res.get("status_code"),
+        )
+        self._sync_run_metrics(
+            ctx,
+            project_id,
+            run_id,
+            ports_discovered=(1 if (web_res.get("status_code") and port) else None),
+            include_rate=True,
+        )
 
         if run_auth and "auth_posture" in self.scope_engine.get_scope(project_id).permitted_categories:
             await ctx.checkpoint()
@@ -957,14 +1112,19 @@ class ScanOrchestrator:
                         ctx.update(phase=f"stage2_nuclei_{prof.nuclei_mode}_worker", tool="nuclei")
                         t0 = time.monotonic()
                         extra_nuclei = split_safe_custom_args(str((custom_tool_args or {}).get("nuclei") or ""))
-                        rem_n = await asyncio.to_thread(
-                            lambda: celery_web_exec_tool.apply_async(
-                                args=("nuclei", url),
-                                kwargs={"kwargs": {"rate_limit_rps": float(prof.nuclei_rate_limit), "risk_level": risk_level, "timeout_sec": 900.0, "extra_args": extra_nuclei or None}},
-                                queue="web",
-                            ).get(timeout=930)
+                        rem_n = await self._dispatch_remote_celery(
+                            ctx,
+                            celery_web_exec_tool,
+                            args=("nuclei", url),
+                            kwargs={"kwargs": {"rate_limit_rps": float(prof.nuclei_rate_limit), "risk_level": risk_level, "extra_args": extra_nuclei or None}},
+                            queue="web",
+                            tool_label="nuclei",
+                            project_id=project_id,
+                            run_id=run_id,
                         )
-                        if rem_n.get("installed"):
+                        if rem_n.get("cancelled_by_user"):
+                            ctx.log("Nuclei cancelled by user; continuing remaining web pipeline stages.", level="WARN")
+                        elif rem_n.get("installed"):
                             n_findings = [NucleiFindingRecord(**item) for item in (rem_n.get("findings") or [])]
                             self.db.record_tool_execution("nuclei", status="completed" if int(rem_n.get("exit_code", 0)) == 0 else "failed", error=str(rem_n.get("stderr", ""))[:200], duration_sec=time.monotonic() - t0)
                             self._record_evidence(
@@ -1010,6 +1170,7 @@ class ScanOrchestrator:
                         ctx.log(f"worker-web Nuclei dispatch failed ({exc}); continuing remaining web pipeline stages.", level="WARN")
                 else:
                     ctx.log("Nuclei binary not installed; built-in safe HTTP/TLS checks completed.", level="INFO")
+            self._sync_run_metrics(ctx, project_id, run_id)
 
         # Stage 3: Directory Discovery (PathPlunderer common.txt -> Gobuster -> Feroxbuster -> Built-in)
         dir_summary: Dict[str, Any] = {}
@@ -1073,14 +1234,19 @@ class ScanOrchestrator:
                 extra_katana = split_safe_custom_args(str((custom_tool_args or {}).get("katana") or ""))
                 if not katana.is_available() and REDIS_URL:
                     from app.core.celery_app import celery_web_exec_tool
-                    rem_k = await asyncio.to_thread(
-                        lambda: celery_web_exec_tool.apply_async(
-                            args=("katana", url),
-                            kwargs={"kwargs": {"depth": 2, "rate_limit_rps": min(self.scope_engine.get_scope(project_id).rate_limit_rps, self.rate_governor.global_rps), "extra_args": extra_katana or None}},
-                            queue="web",
-                        ).get(timeout=180)
+                    rem_k = await self._dispatch_remote_celery(
+                        ctx,
+                        celery_web_exec_tool,
+                        args=("katana", url),
+                        kwargs={"kwargs": {"depth": 2, "rate_limit_rps": min(self.scope_engine.get_scope(project_id).rate_limit_rps, self.rate_governor.global_rps), "extra_args": extra_katana or None}},
+                        queue="web",
+                        tool_label="katana",
+                        project_id=project_id,
+                        run_id=run_id,
                     )
-                    if rem_k.get("installed"):
+                    if rem_k.get("cancelled_by_user"):
+                        ctx.log("Katana crawl cancelled by user; continuing remaining web pipeline stages.", level="WARN")
+                    elif rem_k.get("installed"):
                         crawl_res = rem_k
                         self.db.record_tool_execution("katana", status="completed", duration_sec=time.monotonic() - t0)
                         meta_k = rem_k.get("execution_meta") or {}
@@ -1124,6 +1290,7 @@ class ScanOrchestrator:
             self._record_discovered_endpoint(
                 project_id=project_id, run_id=run_id, url=str(sp_u), method="GET", source="api_spec"
             )
+        self._sync_run_metrics(ctx, project_id, run_id, include_rate=True)
 
         # Stage 4b: Passive Public Archive Discovery (`urlscan.io` + Wayback Machine CDX) & liveness check
         if run_passive_archive:
@@ -1163,6 +1330,7 @@ class ScanOrchestrator:
                         f"Passive archive intel ({arch_host}): urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, "
                         f"checked={len(liveness_map)}, working_2xx_3xx={live_cnt}."
                     )
+                    self._sync_run_metrics(ctx, project_id, run_id, include_rate=True)
                 except Exception as exc:
                     ctx.log(f"Passive archive intel warning ({arch_host}): {exc}", level="WARN")
             else:
@@ -1243,14 +1411,19 @@ class ScanOrchestrator:
                     ctx.update(phase=f"stage5_wapiti_{risk_level}_worker", tool="wapiti")
                     t0 = time.monotonic()
                     extra_wapiti = split_safe_custom_args(str((custom_tool_args or {}).get("wapiti") or ""))
-                    rem_wp = await asyncio.to_thread(
-                        lambda: celery_web_exec_tool.apply_async(
-                            args=("wapiti", url),
-                            kwargs={"kwargs": {"approve_intrusive": risk_level != "low", "risk_level": risk_level, "extra_args": extra_wapiti or None}},
-                            queue="web",
-                        ).get(timeout=330)
+                    rem_wp = await self._dispatch_remote_celery(
+                        ctx,
+                        celery_web_exec_tool,
+                        args=("wapiti", url),
+                        kwargs={"kwargs": {"approve_intrusive": risk_level != "low", "risk_level": risk_level, "extra_args": extra_wapiti or None}},
+                        queue="web",
+                        tool_label="wapiti",
+                        project_id=project_id,
+                        run_id=run_id,
                     )
-                    if rem_wp.get("installed"):
+                    if rem_wp.get("cancelled_by_user"):
+                        ctx.log("Wapiti cancelled by user; continuing remaining web pipeline stages.", level="WARN")
+                    elif rem_wp.get("installed"):
                         self.db.record_tool_execution("wapiti", status="completed" if int(rem_wp.get("exit_code", 0)) == 0 else "failed", error=str(rem_wp.get("stderr", ""))[:200], duration_sec=time.monotonic() - t0)
                         for wf in (rem_wp.get("findings") or []):
                             self.findings.upsert_finding(
@@ -1262,6 +1435,7 @@ class ScanOrchestrator:
                                 recommended_fix=wf["recommended_fix"], references=wf.get("references") or [], assessment_run_id=run_id,
                             )
                             findings_created += 1
+                    self._sync_run_metrics(ctx, project_id, run_id, include_rate=True)
                 except Exception as exc:
                     self.db.record_tool_execution("wapiti", status="failed", error=str(exc), duration_sec=time.monotonic() - t0)
 
@@ -1284,10 +1458,16 @@ class ScanOrchestrator:
             elif REDIS_URL:
                 try:
                     from app.core.celery_app import celery_web_exec_tool
-                    rem_ww = await asyncio.to_thread(
-                        lambda: celery_web_exec_tool.apply_async(args=("whatweb", url), queue="web").get(timeout=90)
+                    rem_ww = await self._dispatch_remote_celery(
+                        ctx,
+                        celery_web_exec_tool,
+                        args=("whatweb", url),
+                        queue="web",
+                        tool_label="whatweb",
+                        project_id=project_id,
+                        run_id=run_id,
                     )
-                    if rem_ww.get("installed"):
+                    if rem_ww.get("installed") and not rem_ww.get("cancelled_by_user"):
                         self.db.record_tool_execution("whatweb", status="completed" if int(rem_ww.get("exit_code", 0)) == 0 else "failed")
                         rem_ww_tech = list(rem_ww.get("tech") or [])
                         all_tech = sorted(set(all_tech + rem_ww_tech))
@@ -1322,14 +1502,19 @@ class ScanOrchestrator:
             elif REDIS_URL:
                 try:
                     from app.core.celery_app import celery_web_exec_tool
-                    rem_nk = await asyncio.to_thread(
-                        lambda: celery_web_exec_tool.apply_async(
-                            args=("nikto", url),
-                            kwargs={"kwargs": {"risk_level": risk_level}},
-                            queue="web",
-                        ).get(timeout=390)
+                    rem_nk = await self._dispatch_remote_celery(
+                        ctx,
+                        celery_web_exec_tool,
+                        args=("nikto", url),
+                        kwargs={"kwargs": {"risk_level": risk_level}},
+                        queue="web",
+                        tool_label="nikto",
+                        project_id=project_id,
+                        run_id=run_id,
                     )
-                    if rem_nk.get("installed"):
+                    if rem_nk.get("cancelled_by_user"):
+                        ctx.log("Nikto cancelled by user; continuing remaining web pipeline stages.", level="WARN")
+                    elif rem_nk.get("installed"):
                         self.db.record_tool_execution("nikto", status="completed" if int(rem_nk.get("exit_code", 0)) == 0 else "failed")
                         for nkf in (rem_nk.get("findings") or []):
                             self.findings.upsert_finding(
@@ -1427,20 +1612,23 @@ class ScanOrchestrator:
                 try:
                     found_params: List[str] = []
                     if arjun_bin:
-                        ar_out = await run_arjun_discovery(ctx, arjun_bin, pm_u, rate_limit_rps=ar_rate, timeout_sec=90.0)
+                        ar_out = await run_arjun_discovery(ctx, arjun_bin, pm_u, rate_limit_rps=ar_rate, timeout_sec=None)
                         found_params = list(ar_out.get("parameters") or [])
                         ex_ar = ar_out.get("execution")
                         self.db.record_tool_execution("arjun", status="completed" if ex_ar and ex_ar.exit_code == 0 else "failed")
                     elif REDIS_URL:
                         from app.core.celery_app import celery_web_exec_tool
-                        rem_ar = await asyncio.to_thread(
-                            lambda: celery_web_exec_tool.apply_async(
-                                args=("arjun", pm_u),
-                                kwargs={"kwargs": {"rate_limit_rps": ar_rate, "timeout_sec": 90.0}},
-                                queue="web",
-                            ).get(timeout=120)
+                        rem_ar = await self._dispatch_remote_celery(
+                            ctx,
+                            celery_web_exec_tool,
+                            args=("arjun", pm_u),
+                            kwargs={"kwargs": {"rate_limit_rps": ar_rate}},
+                            queue="web",
+                            tool_label="arjun",
+                            project_id=project_id,
+                            run_id=run_id,
                         )
-                        if rem_ar.get("installed"):
+                        if rem_ar.get("installed") and not rem_ar.get("cancelled_by_user"):
                             found_params = list(rem_ar.get("parameters") or [])
                             self.db.record_tool_execution("arjun", status="completed" if int(rem_ar.get("exit_code", 0)) == 0 else "failed")
                     if found_params:
@@ -1557,7 +1745,7 @@ class ScanOrchestrator:
                 except Exception:
                     pass
 
-        ctx.update(findings_discovered=findings_created)
+        self._sync_run_metrics(ctx, project_id, run_id, include_rate=True)
         return {
             "url": url,
             "risk_level": risk_level,
@@ -2081,21 +2269,24 @@ class ScanOrchestrator:
                     tool_used = "url_param_parser"
                     if req.use_arjun:
                         if arjun_bin:
-                            ar_out = await run_arjun_discovery(ctx, arjun_bin, u, rate_limit_rps=req.rate_limit_rps, timeout_sec=120.0)
+                            ar_out = await run_arjun_discovery(ctx, arjun_bin, u, rate_limit_rps=req.rate_limit_rps, timeout_sec=None)
                             found = sorted(set(found) | set(ar_out.get("parameters") or []))
                             tool_used = "arjun"
                             ex = ar_out.get("execution")
                             self.db.record_tool_execution("arjun", status="completed" if ex and ex.exit_code == 0 else "failed")
                         elif REDIS_URL:
                             from app.core.celery_app import celery_web_exec_tool
-                            rem_ar = await asyncio.to_thread(
-                                lambda: celery_web_exec_tool.apply_async(
-                                    args=("arjun", u),
-                                    kwargs={"kwargs": {"rate_limit_rps": req.rate_limit_rps, "timeout_sec": 120.0}},
-                                    queue="web",
-                                ).get(timeout=150)
+                            rem_ar = await self._dispatch_remote_celery(
+                                ctx,
+                                celery_web_exec_tool,
+                                args=("arjun", u),
+                                kwargs={"kwargs": {"rate_limit_rps": req.rate_limit_rps}},
+                                queue="web",
+                                tool_label="arjun",
+                                project_id=req.project_id,
+                                run_id=run_id,
                             )
-                            if rem_ar.get("installed"):
+                            if rem_ar.get("installed") and not rem_ar.get("cancelled_by_user"):
                                 found = sorted(set(found) | set(rem_ar.get("parameters") or []))
                                 tool_used = "arjun"
                     classified = classify_parameters(found)
@@ -2259,10 +2450,12 @@ class ScanOrchestrator:
                             extra_nmap = split_safe_custom_args(str((req.custom_tool_args or {}).get("nmap") or ""))
                             ctx.update(phase="web_nmap_safe_vuln_nse", tool="nmap")
                             svc_out = await self._run_nmap_phase(
-                                ctx, nmap, "service", h, ports=[p], risk_level=req.risk_level, timeout_sec=300.0, custom_nmap_args=extra_nmap or None
+                                ctx, nmap, "service", h, ports=[p], risk_level=req.risk_level, timeout_sec=None, custom_nmap_args=extra_nmap or None, project_id=req.project_id, run_id=run_id
                             )
                             if svc_out is not None:
                                 svc_res, svc_hosts = svc_out
+                                open_p_cnt = sum(len([pt for pt in nh.ports if pt.state == "open"]) for nh in svc_hosts)
+                                self._sync_run_metrics(ctx, req.project_id, run_id, ports_discovered=open_p_cnt, include_rate=True)
                                 self._record_evidence(
                                     project_id=req.project_id,
                                     task_id=ctx.task_id,
@@ -2920,8 +3113,10 @@ class ScanOrchestrator:
                     elif REDIS_URL:
                         try:
                             from app.core.celery_app import celery_web_exec_tool
-                            rem_sf = await asyncio.to_thread(lambda: celery_web_exec_tool.apply_async(args=("subfinder", dom), queue="web").get(timeout=120))
-                            if rem_sf.get("installed"):
+                            rem_sf = await self._dispatch_remote_celery(
+                                ctx, celery_web_exec_tool, args=("subfinder", dom), queue="web", tool_label="subfinder", project_id=req.project_id, run_id=run_id
+                            )
+                            if rem_sf.get("installed") and not rem_sf.get("cancelled_by_user"):
                                 self.db.record_tool_execution("subfinder", status="completed")
                                 all_sub_set = sorted(set(all_sub_set) | set(rem_sf.get("subdomains") or []))
                         except Exception:
@@ -2947,8 +3142,10 @@ class ScanOrchestrator:
                     elif REDIS_URL:
                         try:
                             from app.core.celery_app import celery_web_exec_tool
-                            rem_dx = await asyncio.to_thread(lambda: celery_web_exec_tool.apply_async(args=("dnsx", dom), queue="web").get(timeout=90))
-                            if rem_dx.get("installed"):
+                            rem_dx = await self._dispatch_remote_celery(
+                                ctx, celery_web_exec_tool, args=("dnsx", dom), queue="web", tool_label="dnsx", project_id=req.project_id, run_id=run_id
+                            )
+                            if rem_dx.get("installed") and not rem_dx.get("cancelled_by_user"):
                                 dnsx_records = list(rem_dx.get("records") or [])
                                 self.db.record_tool_execution("dnsx", status="completed")
                         except Exception:

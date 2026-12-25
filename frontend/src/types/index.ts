@@ -149,6 +149,11 @@ export interface ScanTask {
   pid?: number | null
   memory_mb?: number
   cpu_percent?: number
+  active_tool?: string
+  active_remote_task_id?: string
+  active_step_started_at?: string
+  active_step_elapsed_sec?: number
+  can_cancel_process?: boolean
 }
 
 export interface OverviewData {

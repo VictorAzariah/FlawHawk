@@ -559,6 +559,11 @@ async def api_cancel_task(task_id: str, request: Request) -> Dict[str, Any]:
     return {"task_id": task_id, "cancelled": await request.app.state.container.task_engine.cancel_task(task_id)}
 
 
+@router.post("/tasks/{task_id}/cancel-process")
+async def api_cancel_task_process(task_id: str, request: Request) -> Dict[str, Any]:
+    return await request.app.state.container.task_engine.cancel_current_process(task_id)
+
+
 @router.post("/tasks/{task_id}/restart")
 async def api_restart_task(task_id: str, request: Request) -> Dict[str, Any]:
     try:

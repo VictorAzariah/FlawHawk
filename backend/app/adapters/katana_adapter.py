@@ -262,7 +262,7 @@ class KatanaAdapter:
         depth: int = 2,
         rate_limit_rps: float = 2.0,
         proxy_url: str = "",
-        timeout_sec: float = 120.0,
+        timeout_sec: Optional[float] = None,
         extra_args: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         parsed_root = urlparse(target_url)
