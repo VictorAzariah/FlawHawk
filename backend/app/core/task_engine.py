@@ -535,18 +535,30 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process, grace_seconds
             except psutil.Error:
                 pass
         try:
-            parent.terminate()
-        except psutil.Error:
+            proc.terminate()
+        except ProcessLookupError:
             pass
 
-        _, alive = psutil.wait_procs(children + [parent], timeout=grace_seconds)
+        _, alive = psutil.wait_procs(children, timeout=grace_seconds)
         for p in alive:
             try:
                 p.kill()
             except psutil.Error:
                 pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
     except psutil.NoSuchProcess:
-        pass
+        if proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                pass
     except Exception:
         try:
             proc.kill()

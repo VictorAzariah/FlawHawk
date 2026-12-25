@@ -187,13 +187,16 @@ class ToolManager:
                 win_names.append(b)
             bin_names = win_names
         else:
+            if meta.get("pip_pkg"):
+                extras.extend(_venv_script_candidates(meta.get("bin_names", [])))
             for b in bin_names:
                 extras.extend([Path(f"/usr/bin/{b}"), Path(f"/usr/sbin/{b}"), Path(f"/usr/local/bin/{b}")])
-        extras.extend(_venv_script_candidates(meta.get("bin_names", [])))
+        if not meta.get("pip_pkg"):
+            extras.extend(_venv_script_candidates(meta.get("bin_names", [])))
         if meta.get("go_pkg"):
             for b in meta.get("bin_names", []):
                 extras.append(Path.home() / "go" / "bin" / (f"{b}.exe" if platform.system() == "Windows" else b))
-        return find_executable(bin_names, extras)
+        return find_executable(bin_names, extras, prefer_extras=bool(custom or meta.get("pip_pkg")))
 
     def _probe_kali_wsl_binaries(self) -> Dict[str, Optional[str]]:
         """Non-destructively inspect which external tools exist in Kali WSL when running on Windows."""
@@ -299,23 +302,37 @@ class ToolManager:
                     txt = conf.read_text(encoding="utf-8", errors="ignore")
                     m = re.search(r'applicationVersion="([^"]+)"', txt)
                     version = m.group(1) if m else "installed"
+                elif platform.system() != "Windows":
+                    version = (await probe_version(exe, ["--version"])) or "installed"
                 else:
                     version = "installed"
                 compat_note = "Local Burp Suite desktop installation detected (dedicated proxy profile mode)."
-            elif name == "offat":
+            elif name in ("offat", "ssh_audit", "arjun", "ghauri", "schemathesis", "wapiti"):
                 import importlib.metadata
-                try:
-                    version = importlib.metadata.version("offat")
-                except Exception:
-                    version = await probe_version(exe, list(meta.get("version_command") or ["--version"]))
-            elif name == "ssh_audit":
-                import importlib.metadata
-                try:
-                    version = importlib.metadata.version("ssh-audit")
-                except Exception:
-                    version = await probe_version(exe, ["--version"])
+                dist_name = {"ssh_audit": "ssh-audit", "wapiti": "wapiti3"}.get(name, name)
+                exe_resolved = str(Path(exe).resolve()).lower()
+                in_active_env = (
+                    exe_resolved.startswith(str(Path(sys.prefix).resolve()).lower())
+                    or exe_resolved.startswith(str(Path(sys.executable).resolve().parent).lower())
+                )
+                if in_active_env:
+                    try:
+                        version = importlib.metadata.version(dist_name)
+                    except Exception:
+                        version = None
+                if not version:
+                    raw_vcmd = meta.get("version_command")
+                    vflags = list(raw_vcmd) if raw_vcmd is not None else ["--version"]
+                    if vflags:
+                        version = await probe_version(exe, vflags)
+                    elif name == "ssh_audit":
+                        version = await probe_version(exe, ["-h"])
+                    else:
+                        version = "installed"
             elif name == "rpcinfo":
                 version = "rpcbind (system)"
+            elif name in ("cloud_enum", "bloodhound_python"):
+                version = "installed"
             else:
                 raw_vcmd = meta.get("version_command")
                 vflags = list(raw_vcmd) if raw_vcmd is not None else ["--version"]
@@ -421,7 +438,7 @@ class ToolManager:
         docker_map = await asyncio.to_thread(self._probe_docker_containers) if include_env_probes else None
         tool_states = self.db.get_tool_states() if self.db else {}
 
-        sem = asyncio.Semaphore(10)
+        sem = asyncio.Semaphore(4)
 
         async def _bounded_check(tool_name: str) -> Dict[str, Any]:
             async with sem:

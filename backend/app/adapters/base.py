@@ -91,12 +91,16 @@ async def run_managed_subprocess(
     timeout_sec: float = 300.0,
     tool_version: str = "",
     env: Optional[Dict[str, str]] = None,
+    redact_values: Optional[List[str]] = None,
 ) -> ExecutionResult:
     """
     Execute a validated argument list without shell=True, stream output lines to task logs,
     enforce timeouts, and support cooperative pause/cancel/process-tree termination.
     """
     cmd_str = format_command_display(args)
+    if redact_values:
+        from app.core.security import redact_secrets
+        cmd_str = redact_secrets(cmd_str, redact_values)
     if ctx:
         ctx.update(executed_command=cmd_str, working_directory=cwd, tool_version=tool_version, status="running")
         ctx.log(f"Executing: {cmd_str}")
@@ -122,6 +126,9 @@ async def run_managed_subprocess(
             if not line:
                 break
             text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if redact_values:
+                from app.core.security import redact_secrets
+                text = redact_secrets(text, redact_values)
             sink.append(text)
             if ctx and text:
                 ctx.log(text, level=level)
@@ -160,6 +167,8 @@ async def run_managed_subprocess(
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _ASCII_BANNER_LINE_RE = re.compile(r"^[_\s/\\|╚╔╗╝═╠╣╦╩╬#*~.=<>-]+$")
+_ASCII_ART_WORD_RE = re.compile(r"_{4,}")
+_ARGPARSE_USAGE_CONT_RE = re.compile(r"^\[-[A-Za-z0-9]")
 
 
 def extract_clean_version(raw: str) -> str:
@@ -172,12 +181,14 @@ def extract_clean_version(raw: str) -> str:
         ln
         for ln in lines
         if not _ASCII_BANNER_LINE_RE.match(ln)
-        and not ln.lower().startswith(("usage:", "try '", "for more information"))
+        and not _ASCII_ART_WORD_RE.search(ln)
+        and not _ARGPARSE_USAGE_CONT_RE.match(ln)
+        and not ln.lower().startswith(("usage:", "try '", "for more information", "options:"))
         and len(ln) >= 2
     ]
     for ln in usable:
         if re.search(
-            r"(?:current\s+version|engine\s+version|version\s*:?\s*v?|gobuster\s+version|testssl\s+version|nmap\s+version|whatweb\s+version|nikto\s+\d|hydra\s+v|medusa\s+v|net-snmp\s+version)",
+            r"(?:current\s+version|engine\s+version|version\s*:?\s*v?|gobuster\s+version|testssl\s+version|nmap\s+version|whatweb\s+version|nikto\s+\d|hydra\s+v|medusa\s+v|net-snmp\s+version|ghauri\s+\d)",
             ln,
             re.IGNORECASE,
         ):
@@ -188,8 +199,8 @@ def extract_clean_version(raw: str) -> str:
     return (usable[0] if usable else lines[0])[:120]
 
 
-async def probe_version(executable: str, args: List[str] | None = None) -> Optional[str]:
-    """Safely capture tool version output with short timeout."""
+async def probe_version(executable: str, args: List[str] | None = None, *, timeout_sec: float = 12.0) -> Optional[str]:
+    """Safely capture tool version output with bounded timeout."""
     cmd = [executable] + (args or ["--version"])
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -198,7 +209,7 @@ async def probe_version(executable: str, args: List[str] | None = None) -> Optio
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
         out_txt = (out or b"").decode("utf-8", errors="replace").strip()
         err_txt = (err or b"").decode("utf-8", errors="replace").strip()
         combined = f"{out_txt}\n{err_txt}".strip()

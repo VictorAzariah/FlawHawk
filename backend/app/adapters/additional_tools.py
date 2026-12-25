@@ -16,12 +16,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.adapters.base import ExecutionResult, probe_version, run_managed_subprocess
-from app.config import find_executable
+from app.config import find_executable, venv_script_candidates
 from app.core.task_engine import TaskContext
 
 
 def _find(names: List[str], custom_path: Optional[str] = None) -> Optional[str]:
     extras = [Path(custom_path)] if custom_path else []
+    extras.extend(venv_script_candidates(names))
     for n in names:
         extras.extend([
             Path.home() / "go" / "bin" / (f"{n}.exe" if platform.system() == "Windows" else n),
@@ -29,7 +30,7 @@ def _find(names: List[str], custom_path: Optional[str] = None) -> Optional[str]:
             Path(f"/usr/sbin/{n}"),
             Path(f"/usr/local/bin/{n}"),
         ])
-    return find_executable(names, extras)
+    return find_executable(names, extras, prefer_extras=True)
 
 
 # --- HTTPX / WHATWEB / NIKTO ---
@@ -100,11 +101,13 @@ async def run_whatweb_fingerprint(
     whatweb_bin: str,
     target_url: str,
 ) -> tuple[ExecutionResult, List[str]]:
-    args = [whatweb_bin, "-a", "1", "--color=never", "--log-json=-", target_url]
     ver = (await probe_version(whatweb_bin, ["--version"])) or "unknown"
     with tempfile.TemporaryDirectory(prefix="flawhawk_whatweb_") as tmpdir:
+        out_json = Path(tmpdir) / "whatweb.json"
+        args = [whatweb_bin, "-a", "1", "--color=never", f"--log-json={out_json}", target_url]
         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=60.0, tool_version=ver)
-    return res, parse_whatweb_json(res.stdout)
+        raw = out_json.read_text(encoding="utf-8", errors="ignore") if out_json.is_file() else res.stdout
+    return res, parse_whatweb_json(raw)
 
 
 def parse_nikto_json(raw_text: str, target_url: str) -> List[Dict[str, Any]]:
@@ -365,8 +368,10 @@ async def run_subfinder_passive(ctx: Optional[TaskContext], bin_path: str, domai
 
 async def run_dnsx_records(ctx: Optional[TaskContext], bin_path: str, domain: str) -> tuple[ExecutionResult, List[Dict[str, Any]]]:
     ver = (await probe_version(bin_path, ["-version"])) or "unknown"
-    args = [bin_path, "-d", domain, "-a", "-aaaa", "-cname", "-mx", "-ns", "-txt", "-resp", "-json", "-silent"]
     with tempfile.TemporaryDirectory(prefix="flawhawk_dnsx_") as tmpdir:
+        domains_file = Path(tmpdir) / "domains.txt"
+        domains_file.write_text(f"{domain.strip()}\n", encoding="utf-8")
+        args = [bin_path, "-l", str(domains_file), "-a", "-aaaa", "-cname", "-mx", "-ns", "-txt", "-resp", "-json", "-silent"]
         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=60.0, tool_version=ver)
     return res, parse_dnsx_jsonl(res.stdout)
 
@@ -512,8 +517,9 @@ async def run_arjun_discovery(
     ver = (await probe_version(bin_path, ["-h"])) or "arjun"
     with tempfile.TemporaryDirectory(prefix="flawhawk_arjun_") as tmpdir:
         out_file = Path(tmpdir) / "arjun.json"
-        delay = round(max(0.2, 1.0 / max(rate_limit_rps, 0.5)), 2)
-        args = [bin_path, "-u", target_url, "-t", "2", "-d", str(delay), "-oJ", str(out_file), "--stable"]
+        delay = round(max(0.1, 1.0 / max(rate_limit_rps, 0.5)), 2)
+        rl = max(1, min(int(round(rate_limit_rps)), 10))
+        args = [bin_path, "-u", target_url, "-t", "2", "-d", str(delay), "--rate-limit", str(rl), "-T", "8", "-oJ", str(out_file)]
         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=timeout_sec, tool_version=ver)
         raw = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.is_file() else ""
         return {"execution": res, "parameters": parse_arjun_json(raw)}

@@ -337,7 +337,16 @@ def celery_web_exec_tool(tool_name: str, target: str, kwargs: dict[str, Any] | N
         ad = SQLiAssessmentAdapter()
         if not ad.sqlmap_bin:
             return {"installed": False, "findings": []}
-        res = asyncio.run(ad.test_parameter(None, target, parameter=str(kw.get("parameter", "")), preferred_engine="sqlmap"))
+        res = asyncio.run(
+            ad.assess_target(
+                None,
+                target,
+                parameter=str(kw.get("parameter", "")),
+                preferred_engine="sqlmap",
+                allow_fallback=bool(kw.get("allow_fallback", True)),
+            )
+        )
+        res["findings"] = [f.__dict__ if hasattr(f, "__dict__") else f for f in (res.get("findings") or [])]
         return {"installed": True, **res}
 
     raise ValueError(f"Unsupported worker-web tool: {tool_name}")

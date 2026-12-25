@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.adapters.base import ExecutionResult, UnsafeArgumentError, probe_version, run_managed_subprocess
-from app.config import find_executable
+from app.config import find_executable, venv_script_candidates
 from app.core.task_engine import TaskContext
 
 FORBIDDEN_SQLI_FLAGS = {
@@ -52,18 +52,20 @@ class SqliFindingRecord:
 
 def find_sqlmap(custom_path: Optional[str] = None) -> Optional[str]:
     extras = [Path(custom_path)] if custom_path else []
+    extras.extend(venv_script_candidates(["sqlmap", "sqlmap.py"]))
     extras.extend([Path("/usr/bin/sqlmap"), Path("/usr/local/bin/sqlmap")])
-    return find_executable(["sqlmap", "sqlmap.py"], extras)
+    return find_executable(["sqlmap", "sqlmap.py"], extras, prefer_extras=bool(custom_path))
 
 
 def find_ghauri(custom_path: Optional[str] = None) -> Optional[str]:
     extras = [Path(custom_path)] if custom_path else []
+    extras.extend(venv_script_candidates(["ghauri"]))
     extras.extend([
         Path("/usr/bin/ghauri"),
         Path("/usr/local/bin/ghauri"),
         Path.home() / ".local" / "bin" / ("ghauri.exe" if platform.system() == "Windows" else "ghauri"),
     ])
-    return find_executable(["ghauri", "ghauri.exe"], extras)
+    return find_executable(["ghauri", "ghauri.exe"], extras, prefer_extras=True)
 
 
 def _validate_sqli_extra_args(extra_args: Optional[List[str]]) -> List[str]:
@@ -104,7 +106,7 @@ def build_safe_sqlmap_command(
         "--technique=BEUST",
         "--threads=1",
         "--delay",
-        f"{max(0.2, min(delay_sec, 5.0)):.1f}",
+        str(max(1, min(int(round(delay_sec)), 5))),
         "--timeout",
         str(max(3, min(int(timeout_sec), 30))),
         "--retries=1",
@@ -144,7 +146,7 @@ def build_safe_ghauri_command(
         "--level=1",
         "--threads=1",
         "--delay",
-        f"{max(0.2, min(delay_sec, 5.0)):.1f}",
+        str(max(1, min(int(round(delay_sec)), 5))),
         "--timeout",
         str(max(3, min(int(timeout_sec), 30))),
         "--retries=1",

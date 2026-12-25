@@ -223,15 +223,51 @@ def detect_subdomain_wordlist(custom_path: Optional[str] = None) -> Optional[str
     return None
 
 
-def find_executable(names: List[str], extra_paths: Optional[List[Path]] = None) -> Optional[str]:
-    """Cross-platform lookup for a binary in PATH or standard OS install folders."""
+def venv_script_candidates(names: List[str]) -> List[Path]:
+    """Return candidate binary paths inside the active Python environment's script folder."""
+    dirs: List[Path] = []
+    bin_sub = "Scripts" if platform.system() == "Windows" else "bin"
+    for d in (
+        Path(sys.executable).parent,
+        Path(sys.prefix) / bin_sub,
+        Path(sys.executable).resolve().parent,
+    ):
+        if d not in dirs:
+            dirs.append(d)
+    cands: List[Path] = []
+    for py_dir in dirs:
+        for nm in names:
+            cands.append(py_dir / nm)
+            if platform.system() == "Windows" and not nm.endswith(".exe"):
+                cands.append(py_dir / f"{nm}.exe")
+    return cands
+
+
+def find_executable(
+    names: List[str],
+    extra_paths: Optional[List[Path]] = None,
+    *,
+    prefer_extras: bool = False,
+) -> Optional[str]:
+    """Cross-platform lookup for a binary in PATH or standard OS/venv install folders."""
+    def _check_extras() -> Optional[str]:
+        if extra_paths:
+            for path in extra_paths:
+                try:
+                    if path.is_file():
+                        return str(path)
+                except OSError:
+                    continue
+        return None
+
+    if prefer_extras:
+        found_extra = _check_extras()
+        if found_extra:
+            return found_extra
+
     for name in names:
         found = shutil.which(name)
         if found:
             return found
 
-    if extra_paths:
-        for path in extra_paths:
-            if path.is_file():
-                return str(path)
-    return None
+    return _check_extras()

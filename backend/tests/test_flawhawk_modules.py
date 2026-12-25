@@ -326,18 +326,30 @@ def test_checklist_profiles_bruteforce_gates_redteam_ai_docker_and_cli(isolated_
         assert "resources" in dk.json()
 
         # RedTeam workflow respects passive scope first & puts discovered asset in unverified queue
-        rt = client.post(
-            "/api/scans/redteam",
-            json={"project_id": pid, "primary_domain": "lab.local", "company_name": "Lab Corp", "use_endpoint_galaxy": False},
-        )
-        assert rt.status_code == 200
-        rt_tid = rt.json()["task_ids"][0]
-        for _ in range(280):
-            st = client.get(f"/api/tasks/{rt_tid}").json()["status"]
-            if st in ("completed", "failed", "cancelled"):
-                break
-            time.sleep(0.15)
-        assert client.get(f"/api/tasks/{rt_tid}").json()["status"] == "completed"
+        # Avoid invoking multi-minute external internet recon binaries against fake `lab.local` in unit tests
+        from unittest.mock import patch
+        from app.adapters import additional_tools as _add_tools
+
+        real_find = _add_tools._find
+
+        def _skip_external_domain_recon(names, custom_path=None):
+            if any(n in ("subfinder", "amass", "dnsx") for n in names):
+                return None
+            return real_find(names, custom_path)
+
+        with patch("app.services.scan_orchestrator._find", side_effect=_skip_external_domain_recon):
+            rt = client.post(
+                "/api/scans/redteam",
+                json={"project_id": pid, "primary_domain": "lab.local", "company_name": "Lab Corp", "use_endpoint_galaxy": False},
+            )
+            assert rt.status_code == 200
+            rt_tid = rt.json()["task_ids"][0]
+            for _ in range(280):
+                st = client.get(f"/api/tasks/{rt_tid}").json()["status"]
+                if st in ("completed", "failed", "cancelled"):
+                    break
+                time.sleep(0.15)
+            assert client.get(f"/api/tasks/{rt_tid}").json()["status"] == "completed"
 
     # Verify CLI --version and --doctor flags execute cleanly
     assert cli_main(["--version"]) == 0

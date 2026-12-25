@@ -294,15 +294,15 @@ def build_validated_custom_command(tool: str, target: str, options: Dict[str, An
         args = ["sslscan", "--no-colour", f"{t}:{int(eff_opts.get('port', 443))}"]
     elif tool == "testssl":
         t_bin = find_executable(["testssl.sh", "testssl"]) or "testssl"
-        args = [t_bin, "--fast" if preset_id == "light" else "--severity", "LOW", t]
+        args = [t_bin, "--fast", t] if preset_id == "light" else [t_bin, "--severity", "LOW", t]
     elif tool == "nikto":
         args = ["nikto", "-h", t, "-maxtime", "120s" if preset_id == "light" else "240s", "-Format", "json"]
     elif tool == "subfinder":
         args = ["subfinder", "-d", t, "-oJ", "-silent"] + (["-all"] if preset_id == "aggressive" else [])
     elif tool == "dnsx":
-        args = ["dnsx", "-d", t, "-a", "-aaaa", "-cname", "-mx", "-ns", "-txt", "-resp", "-json", "-silent"]
+        args = ["dnsx", "-l", "domains.txt", "-a", "-aaaa", "-cname", "-mx", "-ns", "-txt", "-resp", "-json", "-silent"]
     elif tool == "whatweb":
-        args = ["whatweb", "-a", "3" if preset_id == "aggressive" else "1", "--color=never", "--log-json=-", t]
+        args = ["whatweb", "-a", "3" if preset_id == "aggressive" else "1", "--color=never", "--log-json=whatweb.json", t]
     elif tool == "sqlmap":
         from app.adapters.sqli_adapter import build_safe_sqlmap_command, find_sqlmap
         b = find_sqlmap() or "sqlmap"

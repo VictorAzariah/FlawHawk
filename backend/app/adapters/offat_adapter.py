@@ -19,22 +19,15 @@ from urllib.parse import urljoin
 import httpx
 
 from app.adapters.base import ExecutionResult, probe_version, run_managed_subprocess
-from app.config import find_executable
+from app.config import find_executable, venv_script_candidates
 from app.core.task_engine import TaskContext
 
 
 def find_offat(custom_path: Optional[str] = None) -> Optional[str]:
     extras = [Path(custom_path)] if custom_path else []
-    bin_sub = "Scripts" if platform.system() == "Windows" else "bin"
-    for d in (Path(sys.executable).parent, Path(sys.prefix) / bin_sub, Path(sys.executable).resolve().parent):
-        extras.extend([
-            d / "offat.exe",
-            d / "offat",
-            d / "offat-platform.exe",
-            d / "offat-platform",
-        ])
+    extras.extend(venv_script_candidates(["offat", "offat-platform"]))
     extras.extend([Path("/usr/local/bin/offat"), Path("/usr/bin/offat")])
-    return find_executable(["offat", "offat.exe", "offat-platform"], extras)
+    return find_executable(["offat", "offat.exe", "offat-platform"], extras, prefer_extras=True)
 
 
 def _extract_openapi_spec_findings(spec: Dict[str, Any], source_label: str) -> Dict[str, Any]:

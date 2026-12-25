@@ -173,6 +173,7 @@ def test_end_to_end_local_lab_mode3_mode2_reports_and_failures(isolated_containe
                 "run_web_discovery": True,
                 "run_dir_discovery": False,
                 "run_nuclei": False,
+                "risk_level": "low",
             },
         )
         assert m2.status_code == 200

@@ -14,13 +14,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.adapters.base import ExecutionResult, probe_version, run_managed_subprocess
-from app.config import find_executable
+from app.config import find_executable, venv_script_candidates
 from app.core.task_engine import TaskContext
 
 
 def find_schemathesis(custom_path: Optional[str] = None) -> Optional[str]:
     extras = [Path(custom_path)] if custom_path else []
-    return find_executable(["schemathesis", "st"], extras)
+    extras.extend(venv_script_candidates(["schemathesis", "st"]))
+    return find_executable(["schemathesis", "st"], extras, prefer_extras=True)
 
 
 def find_pynt(custom_path: Optional[str] = None) -> Optional[str]:
@@ -88,6 +89,8 @@ class SchemathesisAdapter:
                 "--rate-limit",
                 f"{max(1, int(round(rate_limit_rps)))}/s",
                 "--report",
+                "junit",
+                "--report-junit-path",
                 str(report_path),
                 "--no-color",
             ]
@@ -95,15 +98,28 @@ class SchemathesisAdapter:
                 args.extend(["-H", f"Authorization: {auth_header.strip()}"])
             res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=timeout_sec, tool_version=ver)
             findings: List[Dict[str, Any]] = []
+            junit_failures: List[str] = []
+            if report_path.is_file():
+                try:
+                    import xml.etree.ElementTree as ET
+                    root = ET.fromstring(report_path.read_text(encoding="utf-8", errors="ignore"))
+                    for fail_el in root.findall(".//failure"):
+                        msg = (fail_el.attrib.get("message") or fail_el.text or "").strip()
+                        if msg:
+                            junit_failures.append(msg[:300])
+                except Exception:
+                    pass
             low = (res.stdout + "\n" + res.stderr).lower()
-            if "not_a_server_error" in low and ("failed" in low or "error" in low):
+            has_v4_fail = any(tok in low for tok in ("not_a_server_error", "st101 server error", "server error:", "status_code_conformance", "content_type_conformance"))
+            if junit_failures or (has_v4_fail and ("failed" in low or "error" in low or "failures:" in low)):
+                ev_text = "\n".join(junit_failures[:5]) if junit_failures else (res.stdout[-1200:] or res.stderr[-800:])
                 findings.append({
                     "title": "API Unhandled 5xx / Schema Conformance Failure Detected (Schemathesis)",
                     "severity": "medium",
                     "confidence": "medium",
                     "cwe": "CWE-755",
                     "affected_endpoint": base_url,
-                    "evidence": res.stdout[-1200:] or res.stderr[-800:],
+                    "evidence": ev_text,
                     "description": "Schemathesis OpenAPI schema validation triggered server 5xx or content-type/status conformance failures.",
                     "recommended_fix": "Validate API request DTOs cleanly, return explicit 4xx validation errors, and match documented OpenAPI responses.",
                 })

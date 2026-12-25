@@ -50,8 +50,10 @@ def find_nuclei_templates() -> Optional[Path]:
     env_dir = os.environ.get("NUCLEI_TEMPLATES_DIR", "").strip()
     candidates = ([Path(env_dir)] if env_dir else []) + [
         Path.home() / "nuclei-templates",
+        Path.home() / ".local" / "nuclei-templates",
         Path.home() / ".local" / "share" / "nuclei-templates",
         Path("/root/nuclei-templates"),
+        Path("/root/.local/nuclei-templates"),
         Path("/usr/share/nuclei-templates"),
         Path("/opt/nuclei-templates"),
     ]

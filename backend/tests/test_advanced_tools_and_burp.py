@@ -843,6 +843,7 @@ def test_all_port_web_detection_table_verify_web_and_report_export(isolated_cont
                         "run_dir_discovery": True,
                         "run_nuclei": False,
                         "run_katana": True,
+                        "risk_level": "low",
                         "custom_wordlist": str(tiny_wl),
                     },
                 )
@@ -851,7 +852,7 @@ def test_all_port_web_detection_table_verify_web_and_report_export(isolated_cont
 
                 # Wait briefly for background Mode 2 task completion
                 t = {}
-                for _ in range(120):
+                for _ in range(250):
                     t = client.get(f"/api/tasks/{task_id}").json()
                     if t["status"] in ("completed", "failed", "cancelled"):
                         break

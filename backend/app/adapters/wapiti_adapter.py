@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.adapters.base import ExecutionResult, UnsafeArgumentError, probe_version, run_managed_subprocess
-from app.config import find_executable
+from app.config import find_executable, venv_script_candidates
 from app.core.task_engine import TaskContext
 
 WAPITI_SAFE_MODULES = ["http_headers", "cookieflags", "csp", "htaccess", "backup", "redirect", "ssl", "wapp", "methods"]
@@ -25,11 +25,9 @@ WAPITI_FORBIDDEN_MODULES = {"exec", "shellshock", "buster", "brute_login_form"}
 
 def find_wapiti(custom_path: Optional[str] = None) -> Optional[str]:
     extras = [Path(custom_path)] if custom_path else []
-    bin_sub = "Scripts" if platform.system() == "Windows" else "bin"
-    for d in (Path(sys.executable).parent, Path(sys.prefix) / bin_sub, Path(sys.executable).resolve().parent):
-        extras.extend([d / "wapiti.exe", d / "wapiti"])
+    extras.extend(venv_script_candidates(["wapiti"]))
     extras.extend([Path("/usr/bin/wapiti"), Path("/usr/local/bin/wapiti")])
-    return find_executable(["wapiti", "wapiti.exe"], extras)
+    return find_executable(["wapiti", "wapiti.exe"], extras, prefer_extras=True)
 
 
 def select_wapiti_modules(

@@ -108,9 +108,11 @@ def build_safe_kiterunner_command(
 ) -> List[str]:
     safe_conn = max(1, min(int(max_conn_per_host), 5))
     safe_par = max(1, min(int(max_parallel_hosts), 2))
+    # Kiterunner `scan` requires compiled `.kite` archives; plain text wordlists use `brute`.
+    kr_subcmd = "scan" if wordlist_path.lower().endswith(".kite") else "brute"
     args = [
         kr_bin,
-        "scan",
+        kr_subcmd,
         target_url,
         "-w",
         wordlist_path,
@@ -153,6 +155,11 @@ def parse_kiterunner_json(raw_output: str, base_url: str) -> List[DiscoveredApiE
             full_url = target if target.startswith(("http://", "https://")) else urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
             sc = int(obj.get("status") or obj.get("status_code") or 0)
             length = int(obj.get("length") or obj.get("bytes") or 0)
+            resp_list = obj.get("responses")
+            if not sc and isinstance(resp_list, list) and resp_list and isinstance(resp_list[0], dict):
+                sc = int(resp_list[0].get("sc") or resp_list[0].get("status") or resp_list[0].get("status_code") or 0)
+                if not length:
+                    length = int(resp_list[0].get("len") or resp_list[0].get("length") or resp_list[0].get("bytes") or 0)
             if sc and (method, full_url) not in seen:
                 seen.add((method, full_url))
                 results.append(

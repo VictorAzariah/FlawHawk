@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -1253,7 +1254,15 @@ class ScanOrchestrator:
                     ctx.update(phase="stage5_wpscan_passive", tool="wpscan")
                     wp_ver = (await probe_version(wpscan_bin, ["--version"])) or "unknown"
                     wp_args = [wpscan_bin, "--url", url, "--no-update", "--format", "json", "--enumerate", "vp", "--api-token", wp_key]
-                    wp_res = await run_managed_subprocess(ctx, wp_args, timeout_sec=180.0, tool_version=wp_ver)
+                    with tempfile.TemporaryDirectory(prefix="flawhawk_wpscan_") as wp_tmp:
+                        wp_res = await run_managed_subprocess(
+                            ctx,
+                            wp_args,
+                            cwd=wp_tmp,
+                            timeout_sec=180.0,
+                            tool_version=wp_ver,
+                            redact_values=[wp_key],
+                        )
                     self._record_evidence(
                         project_id=project_id,
                         task_id=ctx.task_id,
