@@ -24,7 +24,7 @@ from docx.shared import Inches, Pt, RGBColor
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image as RLImage, Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from urllib.parse import urlparse
 
@@ -111,17 +111,35 @@ def _clean_text_output(text: str) -> str:
     return _XML_CTRL_RE.sub("", _ANSI_RE.sub("", text or ""))
 
 
-def _read_safe_artifact_raw(raw_path: str, max_chars: int = 40000) -> str:
+def _read_safe_artifact_raw(raw_path: str, max_chars: Optional[int] = None) -> str:
     if not raw_path:
         return ""
     try:
         ev_root = (DATA_DIR / "evidence").resolve()
         cand = Path(raw_path).resolve()
         if ev_root in cand.parents and cand.is_file():
-            return _clean_text_output(cand.read_text(encoding="utf-8", errors="replace"))[:max_chars]
+            txt = _clean_text_output(cand.read_text(encoding="utf-8", errors="replace"))
+            return txt[:max_chars] if max_chars is not None else txt
     except Exception:
         pass
     return ""
+
+
+def _wrap_for_pdf(text: str, width: int = 115) -> List[str]:
+    """Wrap long raw tool lines cleanly so ReportLab Preformatted paginates full output without clipping."""
+    import textwrap
+    chunks: List[str] = []
+    cur_lines: List[str] = []
+    for raw_ln in _clean_text_output(text).splitlines():
+        wrapped = textwrap.wrap(raw_ln, width=width, replace_whitespace=False, drop_whitespace=False) or [""]
+        for wl in wrapped:
+            cur_lines.append(wl)
+            if len(cur_lines) >= 65:
+                chunks.append("\n".join(cur_lines))
+                cur_lines = []
+    if cur_lines:
+        chunks.append("\n".join(cur_lines))
+    return chunks or [""]
 
 
 def _build_severity_donut_svg(sev: Dict[str, int]) -> str:
@@ -453,7 +471,7 @@ class ReportGenerator:
                 with self.db.connection() as conn:
                     for tid in t_ids:
                         lrows = conn.execute(
-                            "SELECT timestamp, level, message FROM task_logs WHERE task_id = ? ORDER BY id ASC LIMIT 600",
+                            "SELECT timestamp, level, message FROM task_logs WHERE task_id = ? ORDER BY id ASC",
                             (tid,),
                         ).fetchall()
                         cur_tool = "general"
@@ -477,7 +495,7 @@ class ReportGenerator:
                             "target": self._scrub(project["name"]),
                             "command": f"(recovered from task_logs)",
                             "created_at": "",
-                            "raw_output": _clean_text_output("\n".join(lines[-250:]))[:35000],
+                            "raw_output": _clean_text_output("\n".join(lines)),
                         })
             except Exception:
                 pass
@@ -663,9 +681,9 @@ class ReportGenerator:
                 f"</tr>"
             )
 
-        # Clean Discovered Endpoints & Suspected Params (top 200)
+        # Complete Clean Discovered Endpoints & Suspected Params (no truncation)
         ep_rows_html = ""
-        for ep in data["endpoints"][:200]:
+        for ep in data["endpoints"]:
             cats_html = "".join(f'<span class="cat-pill">{html.escape(c)}</span>' for c in ep["suspected_categories"]) or '<span class="muted">—</span>'
             params_html = html.escape(", ".join(ep["parameters"])) if ep["parameters"] else '<span class="muted">—</span>'
             safe_href = html.escape(ep["url"], quote=True)
@@ -734,17 +752,17 @@ class ReportGenerator:
             for t in data["tasks"]
         )
         raw_outputs_html = "".join(
-            f"<details class='raw-block'><summary><span class='tool-chip'>{html.escape(ro['tool'])}</span> "
+            f"<details class='raw-block' open><summary><span class='tool-chip'>{html.escape(ro['tool'])}</span> "
             f"<strong>{html.escape(ro['target'])}</strong> "
-            f"<span class='muted'>({len(ro['raw_output']):,} chars)</span>"
+            f"<span class='muted'>({len(ro['raw_output'].splitlines()):,} lines &bull; {len(ro['raw_output']):,} chars)</span>"
             f"{' • ' + html.escape(ro['created_at']) if ro['created_at'] else ''}</summary>"
             f"{'<div class=\"muted\" style=\"margin:6px 0\"><code>' + html.escape(ro['command']) + '</code></div>' if ro['command'] else ''}"
             f"<pre>{html.escape(ro['raw_output'])}</pre></details>"
             for ro in (data.get("raw_tool_outputs") or [])
         )
         appendices_html = "".join(
-            f"<div class='appendix-block'><div class='appendix-hdr'><strong>{html.escape(t['id'])}</strong> &bull; {html.escape(t['target'])} &bull; <span class='muted'>{html.escape(t['started_at'])}</span></div><pre>{html.escape((t['stdout_tail'] or '')[-1500:])}</pre></div>"
-            for t in data["tasks"][:15] if t["stdout_tail"]
+            f"<div class='appendix-block'><div class='appendix-hdr'><strong>{html.escape(t['id'])}</strong> &bull; {html.escape(t['target'])} &bull; <span class='muted'>{html.escape(t['started_at'])}</span></div><pre>{html.escape(_clean_text_output(t['stdout_tail'] or ''))}</pre></div>"
+            for t in data["tasks"] if t["stdout_tail"]
         )
 
         ep_source_pills = "".join(
@@ -856,7 +874,7 @@ class ReportGenerator:
   .appendix-hdr {{ font-size: 12px; color: #7dd3fc; margin-bottom: 4px; }}
   details.raw-block {{ background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 10px 14px; margin-bottom: 10px; }}
   details.raw-block summary {{ cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: #f8fafc; }}
-  details.raw-block pre {{ max-height: 460px; overflow: auto; margin-top: 8px; }}
+  details.raw-block pre {{ margin-top: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }}
   @media (max-width: 820px) {{ .charts-grid {{ grid-template-columns: 1fr; }} }}
   @media print {{
     body {{ background: #fff; color: #0f172a; padding: 0; }}
@@ -958,7 +976,7 @@ class ReportGenerator:
 
   <section id="endpoints">
     <h2><span class="sec-num">4</span> Discovered Endpoints &amp; Suspected Parameters</h2>
-    <p class="muted">Showing up to 200 clean, deduplicated endpoints ({data['summary']['noisy_endpoints_filtered']} noisy/oversized archive fuzz strings filtered out). Working 2xx/3xx and parameterized endpoints appear first.</p>
+    <p class="muted">Showing all {len(data['endpoints'])} clean, deduplicated endpoints ({data['summary']['noisy_endpoints_filtered']} noisy/oversized archive fuzz strings filtered out). Working 2xx/3xx and parameterized endpoints appear first.</p>
     <div style="margin-bottom:10px">{ep_source_pills}</div>
     <div class="table-wrap">
       <table>
@@ -1147,13 +1165,15 @@ class ReportGenerator:
         for ev in data["evidence_artifacts"][:30]:
             doc.add_paragraph(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}", style="List Bullet")
 
-        doc.add_heading("7. Raw Tool Results (Manual Review Excerpts)", level=1)
-        for ro in (data.get("raw_tool_outputs") or [])[:15]:
-            doc.add_heading(f"{ro['tool']} — {ro['target']}", level=2)
-            p_raw = doc.add_paragraph(_clean_text_output(ro["raw_output"] or "")[:6000])
-            for r in p_raw.runs:
-                r.font.name = "Courier New"
-                r.font.size = Pt(7.5)
+        doc.add_heading("7. Complete Raw Tool Results (Manual Review)", level=1)
+        for ro in (data.get("raw_tool_outputs") or []):
+            doc.add_heading(f"{ro['tool']} — {ro['target']} ({len((ro['raw_output'] or '').splitlines())} lines)", level=2)
+            raw_txt = _clean_text_output(ro["raw_output"] or "")
+            for line_chunk_start in range(0, len(raw_txt) or 1, 20000):
+                p_raw = doc.add_paragraph(raw_txt[line_chunk_start:line_chunk_start + 20000])
+                for r in p_raw.runs:
+                    r.font.name = "Courier New"
+                    r.font.size = Pt(7)
 
         doc.save(str(out))
         return out
@@ -1284,10 +1304,13 @@ class ReportGenerator:
         for ev in data["evidence_artifacts"][:25]:
             story.append(Paragraph(html.escape(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}"), mono))
 
-        story.append(Paragraph("6. Raw Tool Results (Manual Review Excerpts)", h1))
-        for ro in (data.get("raw_tool_outputs") or [])[:12]:
-            story.append(Paragraph(html.escape(f"{ro['tool']} — {ro['target']} ({ro['command'][:80]})"), h2))
-            story.append(Paragraph(html.escape(_clean_text_output(ro["raw_output"] or "")[:3000]).replace("\n", "<br/>"), mono))
+        story.append(Paragraph("6. Complete Raw Tool Results (Manual Review)", h1))
+        pdf_mono = ParagraphStyle("PdfRawMono", fontName="Courier", fontSize=6.2, leading=7.8, backColor=colors.HexColor("#f1f5f9"))
+        for ro in (data.get("raw_tool_outputs") or []):
+            story.append(Paragraph(html.escape(f"{ro['tool']} — {ro['target']} ({len((ro['raw_output'] or '').splitlines())} lines | {ro['command'][:90]})"), h2))
+            for chunk in _wrap_for_pdf(ro["raw_output"] or "", width=118):
+                story.append(Preformatted(chunk, pdf_mono))
+                story.append(Spacer(1, 2))
 
         doc.build(story)
         return out

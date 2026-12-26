@@ -792,7 +792,7 @@ class ScanOrchestrator:
                 ev_dir.mkdir(parents=True, exist_ok=True)
                 safe_tool = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (tool or "tool"))[:40]
                 out_f = ev_dir / f"{ev_id}_{safe_tool}.txt"
-                clean_raw = redact_secrets(raw_output)[-100000:]
+                clean_raw = redact_secrets(raw_output)
                 out_f.write_text(clean_raw, encoding="utf-8", errors="replace")
                 file_path = str(out_f)
             except Exception:
@@ -1456,7 +1456,7 @@ class ScanOrchestrator:
                         tool="wayback_cdx", target=arch_host,
                         executed_command=f"urlscan.io + wayback_cdx ({arch_host})",
                         summary=f"urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, checked={len(liveness_map)}, working_2xx_3xx={live_cnt}",
-                        raw_output="\n".join(f"[{liveness_map.get(u) if liveness_map.get(u) is not None else '-'}] {u}" for u in combined_archive[:400]),
+                        raw_output="\n".join(f"[{liveness_map.get(u) if liveness_map.get(u) is not None else '-'}] {u}" for u in combined_archive),
                     )
                     ctx.log(
                         f"Passive archive intel ({arch_host}): urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, "
@@ -1743,9 +1743,9 @@ class ScanOrchestrator:
                     executed_command=f"flawhawk_js_analyzer {url}",
                     summary=f"JS assets={js_files_cnt}, endpoints={js_eps_cnt}, secrets/findings={js_fnd_cnt}",
                     raw_output=json.dumps({
-                        "scripts": list(js_summary.get("scripts") or js_summary.get("js_files") or seed_extra_js)[:50],
-                        "endpoints": list(js_summary.get("endpoints") or [])[:100],
-                        "findings": [{"title": x.get("title"), "severity": x.get("severity"), "endpoint": x.get("affected_endpoint")} for x in (js_summary.get("findings") or [])[:50]],
+                        "scripts": list(js_summary.get("scripts") or js_summary.get("js_files") or seed_extra_js),
+                        "endpoints": list(js_summary.get("endpoints") or []),
+                        "findings": [{"title": x.get("title"), "severity": x.get("severity"), "endpoint": x.get("affected_endpoint")} for x in (js_summary.get("findings") or [])],
                     }, indent=2),
                 )
                 ctx.log(f"JS/TS & secret analysis: assets={js_files_cnt}, endpoints={js_eps_cnt}, findings={js_fnd_cnt}.")
