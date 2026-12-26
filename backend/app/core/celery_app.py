@@ -193,6 +193,7 @@ def celery_cloud_prowler(
         "tool_version": res.tool_version,
         "command_str": res.command_str,
         "stderr": (res.stderr or "")[-600:],
+        "raw_output": (res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
         "records": [
             {
                 "finding_id": r.finding_id,
@@ -264,6 +265,7 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
                 "exit_code": res.exit_code,
                 "tool_version": res.tool_version,
                 "command_str": res.command_str,
+                "raw_output": (res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
                 "findings": [f.__dict__ for f in nf],
             }
 
@@ -290,6 +292,7 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
             if ex:
                 out["cancelled_by_user"] = bool(ex.cancelled_by_user)
                 out["execution_meta"] = {"tool_version": ex.tool_version, "command_str": ex.command_str, "exit_code": ex.exit_code}
+                out["raw_output"] = (ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")
             return out
 
         if tool_name == "wapiti":
@@ -343,6 +346,7 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
                 "exit_code": ex.exit_code,
                 "tool_version": ex.tool_version,
                 "command_str": ex.command_str,
+                "raw_output": (ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else ""),
                 "parameters": out["parameters"],
             }
 
@@ -389,7 +393,15 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
             if not b:
                 return {"installed": False, "subdomains": []}
             res, subs = asyncio.run(run_subfinder_passive(rctx, b, target))  # type: ignore[arg-type]
-            return {"installed": True, "cancelled_by_user": bool(res.cancelled_by_user), "exit_code": res.exit_code, "tool_version": res.tool_version, "command_str": res.command_str, "subdomains": subs}
+            return {
+                "installed": True,
+                "cancelled_by_user": bool(res.cancelled_by_user),
+                "exit_code": res.exit_code,
+                "tool_version": res.tool_version,
+                "command_str": res.command_str,
+                "raw_output": (res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
+                "subdomains": subs,
+            }
 
         if tool_name == "dnsx":
             from app.adapters.additional_tools import _find, run_dnsx_records
@@ -398,7 +410,15 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
             if not b:
                 return {"installed": False, "records": []}
             res, recs = asyncio.run(run_dnsx_records(rctx, b, target))  # type: ignore[arg-type]
-            return {"installed": True, "cancelled_by_user": bool(res.cancelled_by_user), "exit_code": res.exit_code, "tool_version": res.tool_version, "command_str": res.command_str, "records": recs}
+            return {
+                "installed": True,
+                "cancelled_by_user": bool(res.cancelled_by_user),
+                "exit_code": res.exit_code,
+                "tool_version": res.tool_version,
+                "command_str": res.command_str,
+                "raw_output": (res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
+                "records": recs,
+            }
 
         if tool_name == "sqlmap":
             from app.adapters.sqli_adapter import SQLiAssessmentAdapter
@@ -443,54 +463,54 @@ def celery_network_exec_probe(tool_name: str, host: str, port: int = 0, kwargs: 
         b = _find(["ssh-audit"])
         if not b:
             return {"installed": False, "findings": []}
-        _, fnds = asyncio.run(run_ssh_audit(None, b, host, int(port or 22)))
-        return {"installed": True, "findings": fnds}
+        ex, fnds = asyncio.run(run_ssh_audit(None, b, host, int(port or 22)))
+        return {"installed": True, "command_str": ex.command_str, "tool_version": ex.tool_version, "raw_output": (ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else ""), "findings": fnds}
     if tool_name == "sslscan":
         b = _find(["sslscan"])
         if not b:
             return {"installed": False, "findings": []}
-        _, fnds = asyncio.run(run_sslscan_audit(None, b, host, int(port or 443)))
-        return {"installed": True, "findings": fnds}
+        ex, fnds = asyncio.run(run_sslscan_audit(None, b, host, int(port or 443)))
+        return {"installed": True, "command_str": ex.command_str, "tool_version": ex.tool_version, "raw_output": (ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else ""), "findings": fnds}
     if tool_name == "smbclient":
         b = _find(["smbclient"])
         if not b:
             return {"installed": False, "shares": [], "anonymous_listed": False}
         out = asyncio.run(run_smbclient_anon_shares(None, b, host, int(port or 445)))
-        out.pop("execution", None)
-        return {"installed": True, **out}
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
     if tool_name == "rpcclient":
         b = _find(["rpcclient"])
         if not b:
             return {"installed": False, "null_session_allowed": False}
         out = asyncio.run(run_rpcclient_null_check(None, b, host))
-        out.pop("execution", None)
-        return {"installed": True, **out}
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
     if tool_name == "ldapsearch":
         b = _find(["ldapsearch"])
         if not b:
             return {"installed": False, "anonymous_rootdse": False, "naming_contexts": []}
         out = asyncio.run(run_ldapsearch_rootdse(None, b, host, int(port or 389), use_tls=bool(kw.get("use_tls"))))
-        out.pop("execution", None)
-        return {"installed": True, **out}
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
     if tool_name == "showmount":
         b = _find(["showmount"])
         if not b:
             return {"installed": False, "exports": []}
         out = asyncio.run(run_showmount_exports(None, b, host))
-        out.pop("execution", None)
-        return {"installed": True, **out}
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
     if tool_name == "rpcinfo":
         b = _find(["rpcinfo"])
         if not b:
             return {"installed": False, "services": []}
         out = asyncio.run(run_rpcinfo_probe(None, b, host))
-        out.pop("execution", None)
-        return {"installed": True, **out}
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
     if tool_name == "snmpwalk":
         b = _find(["snmpwalk"])
         if not b:
             return {"installed": False, "responded": False}
         out = asyncio.run(run_snmpwalk_explicit(None, b, host, int(port or 161), str(kw.get("community", ""))))
-        out.pop("execution", None)
-        return {"installed": True, **out}
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
     raise ValueError(f"Unsupported worker-network probe: {tool_name}")

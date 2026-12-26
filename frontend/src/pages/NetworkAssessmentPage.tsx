@@ -150,6 +150,23 @@ export function NetworkAssessmentPage({
 
       <NoProjectBanner selectedProjectId={selectedProjectId} />
 
+      {selectedProjectId && (
+        <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11px]">
+          <span className="text-zinc-500 mr-1">Network Report:</span>
+          {(['html', 'docx', 'pdf'] as const).map((fmt) => (
+            <a
+              key={fmt}
+              href={`/api/projects/${encodeURIComponent(selectedProjectId)}/reports/${fmt}?module=network`}
+              target="_blank"
+              rel="noreferrer"
+              className="px-2.5 py-1.5 rounded bg-[#101010] border border-zinc-800 hover:border-teal-500 text-teal-300 uppercase font-semibold"
+            >
+              {fmt}
+            </a>
+          ))}
+        </div>
+      )}
+
       <div className="bg-[#0A0A0A] border border-zinc-800/90 rounded-lg p-3.5 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
         <div>
           <label className="block text-zinc-400 mb-1">Optional Specific CVE Check (Nuclei <code className="text-cyan-300">-id</code>)</label>

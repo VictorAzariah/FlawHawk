@@ -72,3 +72,95 @@ def test_telemetry_strip_flag() -> None:
 def test_split_and_filter_cr_line_keeps_trailing_message() -> None:
     out = split_and_filter_cr_line("198/206 chunks\r[!] Processing chunks: 206/206\r[+] Found param: id")
     assert out == ["[+] Found param: id"]
+
+
+def test_classify_output_line_and_command_extraction() -> None:
+    from app.core.output_filter import classify_output_line, count_output_highlights, extract_command_from_raw
+
+    sample = "\n".join([
+        "[05:52:33] [INFO] Executing: /usr/local/bin/nikto -h http://testasp.vulnweb.com",
+        "+ [600376] Microsoft-IIS/8.5 may be outdated (current is at least 10.0).",
+        "+ [999979] /aspnet_client: RFC-1918 IP address found in the 'location' header.",
+        "+ [013587] /: Suggested security header missing: content-security-policy.",
+        "80/tcp   open  http    Microsoft IIS httpd 8.5",
+        "[SECRETS] No new secrets found.",
+        '{"template-id":"cve-2021-44228","info":{"severity":"critical"}}',
+        '{"template-id":"tech-detect","info":{"severity":"info"}}',
+        "http://testasp.vulnweb.com/robots.txt     1l       2w        13c",
+        "CSP is not set for URL: http://testasp.vulnweb.com/",
+        "SMB signing:False on 10.0.0.5",
+        "[!] No parameters were discovered.",
+    ])
+    assert extract_command_from_raw(sample) == "/usr/local/bin/nikto -h http://testasp.vulnweb.com"
+    assert classify_output_line("[05:52:33] [INFO] Executing: /usr/bin/nmap -sV 10.0.0.1", "nmap") == "cmd"
+    assert classify_output_line("+ [600376] Microsoft-IIS/8.5 may be outdated", "nikto") == "vuln"
+    assert classify_output_line("+ [999979] /aspnet_client: RFC-1918 IP address found", "nikto") == "vuln"
+    assert classify_output_line("+ [013587] /: Suggested security header missing: csp.", "nikto") == "warn"
+    assert classify_output_line("80/tcp   open  http    Microsoft IIS httpd 8.5", "nmap") == "info"
+    assert classify_output_line("[SECRETS] No new secrets found.", "pathplunderer") == ""
+    assert classify_output_line('{"template-id":"cve-2021-44228","info":{"severity":"critical"}}', "nuclei") == "vuln"
+    assert classify_output_line('{"template-id":"tech-detect","info":{"severity":"info"}}', "nuclei") == ""
+    assert classify_output_line("http://testasp.vulnweb.com/robots.txt 200", "pathplunderer") == "warn"
+    assert classify_output_line("CSP is not set for URL: http://target/", "wapiti") == "warn"
+    assert classify_output_line("SMB signing:False on 10.0.0.5", "nxc") == "vuln"
+    assert classify_output_line("[!] No parameters were discovered.", "arjun") == ""
+    hl = count_output_highlights(sample, tool="nmap")
+    assert hl["vuln"] >= 4
+    assert hl["warn"] >= 3
+    assert hl["info"] >= 1
+
+
+def test_reports_all_modules_cmd_and_highlights(tmp_path: Path) -> None:
+    from app.core.database import Database
+    from app.core.scope_engine import ScopeEngine, ScopePolicy
+    from app.core.security import SecretVault
+    from app.reports.generator import ReportGenerator
+
+    db = Database(tmp_path / "test.db")
+    db.init_schema()
+    vault = SecretVault(tmp_path / "vault")
+    scope = ScopeEngine(db)
+    pid = "prj-modtest"
+    with db.connection() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, name, description, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (pid, "MultiMod", "Test all modules", "", "2026-12-26T00:00:00Z", "2026-12-26T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO scopes (project_id, authorized_ips, updated_at) VALUES (?, ?, ?)",
+            (pid, '["10.0.0.5"]', "2026-12-26T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO evidence_artifacts (id, project_id, task_id, artifact_type, tool, tool_version, target, executed_command, file_path, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ev-1", pid, "t-1", "nmap_xml", "nmap", "7.95", "10.0.0.5", "nmap -sV --open 10.0.0.5", "", "Open port 445", "2026-12-26T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, mode, target, tool, operation, tool_version, status, executed_command, stdout_tail, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("t-1", pid, "network_audit", "10.0.0.5", "nmap", "port_scan", "7.95", "completed", "nmap -sV --open 10.0.0.5", "445/tcp open microsoft-ds\nCVE-2017-0144 VULNERABLE", "2026-12-26T00:00:00Z", "2026-12-26T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO task_logs (task_id, timestamp, level, message) VALUES (?, ?, ?, ?)",
+            ("t-1", "2026-12-26T00:00:01Z", "INFO", "Executing: /usr/bin/nmap -sV --open 10.0.0.5"),
+        )
+        conn.execute(
+            "INSERT INTO task_logs (task_id, timestamp, level, message) VALUES (?, ?, ?, ?)",
+            ("t-1", "2026-12-26T00:00:02Z", "INFO", "445/tcp open microsoft-ds"),
+        )
+        conn.execute(
+            "INSERT INTO task_logs (task_id, timestamp, level, message) VALUES (?, ?, ?, ?)",
+            ("t-1", "2026-12-26T00:00:03Z", "INFO", "CVE-2017-0144 VULNERABLE"),
+        )
+    rg = ReportGenerator(db, scope, vault)
+    for mod in ("combined", "web", "api", "network", "cloud", "redteam"):
+        hp = rg.generate_html(pid, output_path=tmp_path / f"{mod}.html", module=mod)
+        dp = rg.generate_docx(pid, output_path=tmp_path / f"{mod}.docx", module=mod)
+        pp = rg.generate_pdf(pid, output_path=tmp_path / f"{mod}.pdf", module=mod)
+        html_txt = hp.read_text(encoding="utf-8")
+        assert hp.stat().st_size > 1000 and dp.stat().st_size > 5000 and pp.stat().st_size > 1000
+        if mod in ("combined", "network", "redteam"):
+            assert "CMD USED" in html_txt
+            assert "nmap -sV --open 10.0.0.5" in html_txt
+            assert "hl-vuln" in html_txt
+            assert "hl-info" in html_txt
+        if mod == "cloud":
+            assert 'id="pathplunderer"' not in html_txt

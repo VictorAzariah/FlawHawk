@@ -197,38 +197,55 @@ export function CloudAssessmentPage({
           onOpenHelp={onOpenHelp}
         />
 
-        <button
-          onClick={async () => {
-            setErr('')
-            try {
-              await api.launchCloud({
-                project_id: selectedProjectId,
-                domains: cloudDomains.split(/[\s,]+/).filter(Boolean),
-                scoped_storage_urls: cloudStorageUrls.split(/[\s,]+/).filter(Boolean),
-                local_trivy_targets: trivyTargets.split(',').map((s) => s.trim()).filter(Boolean),
-                trivy_target_type: trivyType,
-                run_prowler: runProwler,
-                prowler_provider: prowlerProvider,
-                prowler_target: prowlerTarget.trim(),
-                prowler_services: prowlerServices.split(',').map((s) => s.trim()).filter(Boolean),
-                prowler_compliance: prowlerCompliance.trim(),
-                prowler_aws_profile: prowlerAwsProfile.trim(),
-                prowler_gcp_project: prowlerGcpProject.trim(),
-                approve_live_cloud_prowler: approveLiveProwler,
-                risk_level: riskLevel,
-                approve_high_risk_intrusive: approveHighRisk,
-                custom_tool_args: customToolArgs,
-              })
-              onLaunched()
-            } catch (e) {
-              setErr((e as Error).message)
-            }
-          }}
-          disabled={!selectedProjectId || (riskLevel === 'high' && !approveHighRisk) || (runProwler && prowlerProvider !== 'iac' && !approveLiveProwler)}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-fuchsia-600 hover:bg-fuchsia-500 disabled:opacity-50 font-semibold text-white"
-        >
-          <Play className="w-3.5 h-3.5" /> Start Cloud, Trivy &amp; Prowler Assessment
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={async () => {
+              setErr('')
+              try {
+                await api.launchCloud({
+                  project_id: selectedProjectId,
+                  domains: cloudDomains.split(/[\s,]+/).filter(Boolean),
+                  scoped_storage_urls: cloudStorageUrls.split(/[\s,]+/).filter(Boolean),
+                  local_trivy_targets: trivyTargets.split(',').map((s) => s.trim()).filter(Boolean),
+                  trivy_target_type: trivyType,
+                  run_prowler: runProwler,
+                  prowler_provider: prowlerProvider,
+                  prowler_target: prowlerTarget.trim(),
+                  prowler_services: prowlerServices.split(',').map((s) => s.trim()).filter(Boolean),
+                  prowler_compliance: prowlerCompliance.trim(),
+                  prowler_aws_profile: prowlerAwsProfile.trim(),
+                  prowler_gcp_project: prowlerGcpProject.trim(),
+                  approve_live_cloud_prowler: approveLiveProwler,
+                  risk_level: riskLevel,
+                  approve_high_risk_intrusive: approveHighRisk,
+                  custom_tool_args: customToolArgs,
+                })
+                onLaunched()
+              } catch (e) {
+                setErr((e as Error).message)
+              }
+            }}
+            disabled={!selectedProjectId || (riskLevel === 'high' && !approveHighRisk) || (runProwler && prowlerProvider !== 'iac' && !approveLiveProwler)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-fuchsia-600 hover:bg-fuchsia-500 disabled:opacity-50 font-semibold text-white"
+          >
+            <Play className="w-3.5 h-3.5" /> Start Cloud, Trivy &amp; Prowler Assessment
+          </button>
+          {selectedProjectId && (
+            <div className="inline-flex flex-wrap gap-1.5">
+              {(['html', 'docx', 'pdf'] as const).map((fmt) => (
+                <a
+                  key={fmt}
+                  href={`/api/projects/${encodeURIComponent(selectedProjectId)}/reports/${fmt}?module=cloud`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3 py-2 rounded bg-[#101010] border border-zinc-800 hover:border-fuchsia-500 text-fuchsia-300 uppercase text-[11px] font-semibold"
+                >
+                  Cloud {fmt}
+                </a>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       <CommandPreviewPanel selectedProjectId={selectedProjectId} defaultTool="prowler" defaultTarget="/app/docker" onOpenHelp={onOpenHelp} />

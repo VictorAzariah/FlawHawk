@@ -371,9 +371,11 @@ class ScanOrchestrator:
         for tgt in targets[:8]:
             await ctx.checkpoint()
             try:
+                raw_out = ""
                 if nuclei.is_available():
                     res, n_findings = await nuclei.scan_specific_cve(ctx, tgt, ",".join(cves))
                     cmd_s, ver_s, ex_c = res.command_str, res.tool_version, res.exit_code
+                    raw_out = (res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else "")
                 else:
                     from app.core.celery_app import celery_web_exec_tool
                     ctx.log(f"Dispatching Nuclei specific CVE ({','.join(cves)}) on {tgt} to worker-web queue.")
@@ -395,6 +397,7 @@ class ScanOrchestrator:
                     from app.adapters.nuclei_adapter import NucleiFindingRecord
                     n_findings = [NucleiFindingRecord(**item) for item in (rem.get("findings") or [])]
                     cmd_s, ver_s, ex_c = str(rem.get("command_str", "")), str(rem.get("tool_version", "")), int(rem.get("exit_code", 0))
+                    raw_out = str(rem.get("raw_output", ""))
                 self._record_evidence(
                     project_id=project_id,
                     task_id=ctx.task_id,
@@ -404,6 +407,7 @@ class ScanOrchestrator:
                     target=tgt,
                     executed_command=cmd_s,
                     summary=f"CVEs={','.join(cves)}, matches={len(n_findings)}, exit={ex_c}",
+                    raw_output=raw_out,
                 )
                 for nf in n_findings:
                     self.findings.upsert_finding(
@@ -897,6 +901,7 @@ class ScanOrchestrator:
                     project_id=project_id, task_id=ctx.task_id, artifact_type="httpx_jsonl",
                     tool="httpx", tool_version=hx_res.tool_version, target=url,
                     executed_command=hx_res.command_str, summary=f"Records={len(hx_recs)}, tech={', '.join(httpx_tech[:6])}",
+                    raw_output=(hx_res.stdout or "") + (f"\n--- STDERR ---\n{hx_res.stderr}" if hx_res.stderr else ""),
                 )
             except Exception as exc:
                 self.db.record_tool_execution("httpx", status="failed", error=str(exc), duration_sec=time.monotonic() - t0)
@@ -1060,6 +1065,7 @@ class ScanOrchestrator:
                         project_id=project_id, task_id=ctx.task_id, artifact_type="nuclei_jsonl",
                         tool="nuclei", tool_version=res.tool_version, target=url,
                         executed_command=res.command_str, summary=f"Findings={len(n_findings)}, exit={res.exit_code}",
+                        raw_output=(res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
                     )
                     for nf in n_findings:
                         n_refs = list(nf.reference or [])
@@ -1371,7 +1377,7 @@ class ScanOrchestrator:
                             tool="katana", tool_version=str(meta_k.get("tool_version", "")), target=url,
                             executed_command=str(meta_k.get("command_str", "")),
                             summary=f"Endpoints={len(rem_k.get('endpoints') or [])}, JS={len(rem_k.get('js_files') or [])}",
-                            raw_output="=== ENDPOINTS ===\n" + "\n".join(str(x) for x in (rem_k.get("endpoints") or [])) + "\n\n=== JS FILES ===\n" + "\n".join(str(x) for x in (rem_k.get("js_files") or [])),
+                            raw_output=str(rem_k.get("raw_output", "")) or ("=== ENDPOINTS ===\n" + "\n".join(str(x) for x in (rem_k.get("endpoints") or [])) + "\n\n=== JS FILES ===\n" + "\n".join(str(x) for x in (rem_k.get("js_files") or []))),
                         )
                 else:
                     crawl_res = await katana.crawl(
@@ -1390,6 +1396,7 @@ class ScanOrchestrator:
                             project_id=project_id, task_id=ctx.task_id, artifact_type="katana_jsonl",
                             tool="katana", tool_version=ex.tool_version, target=url,
                             executed_command=ex.command_str, summary=f"Endpoints={len(crawl_res.get('endpoints') or [])}, JS={len(crawl_res.get('js_files') or [])}",
+                            raw_output=(ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else ""),
                         )
             except Exception as exc:
                 self.db.record_tool_execution("katana", status="failed", error=str(exc), duration_sec=time.monotonic() - t0)
@@ -1525,6 +1532,7 @@ class ScanOrchestrator:
                         project_id=project_id, task_id=ctx.task_id, artifact_type="wapiti_json",
                         tool="wapiti", tool_version=w_res.tool_version, target=url,
                         executed_command=w_res.command_str, summary=f"Findings={len(w_findings)}, exit={w_res.exit_code}",
+                        raw_output=(w_res.stdout or "") + (f"\n--- STDERR ---\n{w_res.stderr}" if w_res.stderr else ""),
                     )
                     for wf in w_findings:
                         self.findings.upsert_finding(
@@ -1822,6 +1830,14 @@ class ScanOrchestrator:
                         found_params = list(ar_out.get("parameters") or [])
                         ex_ar = ar_out.get("execution")
                         self.db.record_tool_execution("arjun", status="completed" if ex_ar and ex_ar.exit_code == 0 else "failed")
+                        if ex_ar:
+                            self._record_evidence(
+                                project_id=project_id, task_id=ctx.task_id, artifact_type="arjun_json",
+                                tool="arjun", tool_version=ex_ar.tool_version, target=pm_u,
+                                executed_command=ex_ar.command_str,
+                                summary=f"Parameters={len(found_params)}: {', '.join(found_params[:15])}",
+                                raw_output=(ex_ar.stdout or "") + (f"\n--- STDERR ---\n{ex_ar.stderr}" if ex_ar.stderr else ""),
+                            )
                     elif REDIS_URL:
                         from app.core.celery_app import celery_web_exec_tool
                         rem_ar = await self._dispatch_remote_celery(
@@ -1837,6 +1853,13 @@ class ScanOrchestrator:
                         if rem_ar.get("installed") and not rem_ar.get("cancelled_by_user"):
                             found_params = list(rem_ar.get("parameters") or [])
                             self.db.record_tool_execution("arjun", status="completed" if int(rem_ar.get("exit_code", 0)) == 0 else "failed")
+                            self._record_evidence(
+                                project_id=project_id, task_id=ctx.task_id, artifact_type="arjun_json",
+                                tool="arjun", tool_version=str(rem_ar.get("tool_version", "")), target=pm_u,
+                                executed_command=str(rem_ar.get("command_str", "")),
+                                summary=f"Parameters={len(found_params)}: {', '.join(found_params[:15])}",
+                                raw_output=str(rem_ar.get("raw_output", "")),
+                            )
                     if found_params:
                         self._record_discovered_endpoint(
                             project_id=project_id, run_id=run_id, url=pm_u, method="GET",
@@ -1894,6 +1917,7 @@ class ScanOrchestrator:
                             target=target_u,
                             executed_command=ex.get("command", ""),
                             summary=f"exit={ex.get('exit_code')}, fallback_reason={sq_res.get('fallback_reason') or 'none'}",
+                            raw_output=str(ex.get("stdout") or ex.get("raw_output") or "") + (f"\n--- STDERR ---\n{ex.get('stderr')}" if ex.get("stderr") else ""),
                         )
                     for sqf in sq_res.get("findings") or []:
                         self.findings.upsert_finding(
@@ -1947,6 +1971,7 @@ class ScanOrchestrator:
                         target=url,
                         executed_command=wp_res.command_str,
                         summary=f"exit={wp_res.exit_code}, authenticated_token=yes (redacted)",
+                        raw_output=(wp_res.stdout or "") + (f"\n--- STDERR ---\n{wp_res.stderr}" if wp_res.stderr else ""),
                     )
                 except Exception:
                     pass
@@ -2026,6 +2051,7 @@ class ScanOrchestrator:
                                 target=target_ip,
                                 executed_command=tcp_res.command_str,
                                 summary=f"Exit={tcp_res.exit_code}, hosts={len(tcp_hosts)}",
+                                raw_output=(tcp_res.stdout or "") + (f"\n--- STDERR ---\n{tcp_res.stderr}" if tcp_res.stderr else ""),
                             )
                             for h in tcp_hosts:
                                 for p in h.ports:
@@ -2560,6 +2586,7 @@ class ScanOrchestrator:
                     target=req.query,
                     executed_command=res.command_str,
                     summary=f"Collected {len(ips)} unique IP(s), exit={res.exit_code}",
+                    raw_output=(res.stdout or "\n".join(ips)) + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
                 )
                 verified_cnt = 0
                 for ip_str in ips:
@@ -3182,6 +3209,7 @@ class ScanOrchestrator:
                             target=req.prowler_target or req.prowler_provider,
                             executed_command=str(pr.get("command_str", "")),
                             summary=f"Provider={req.prowler_provider}, fail_findings={len(pr.get('records') or [])}, exit={pr.get('exit_code')}",
+                            raw_output=str(pr.get("raw_output") or "") or json.dumps(pr.get("records") or [], indent=2),
                         )
                     prowler_result = {
                         "provider": req.prowler_provider,
@@ -3575,6 +3603,7 @@ class ScanOrchestrator:
                                         target=target_ip,
                                         executed_command=tcp_res.command_str,
                                         summary=f"Exit={tcp_res.exit_code}, hosts={len(tcp_hosts)}",
+                                        raw_output=(tcp_res.stdout or "") + (f"\n--- STDERR ---\n{tcp_res.stderr}" if tcp_res.stderr else ""),
                                     )
                                     for h in tcp_hosts:
                                         for p in h.ports:
@@ -4041,6 +4070,7 @@ class ScanOrchestrator:
                     project_id=req.project_id, task_id=ctx.task_id, artifact_type="wapiti_json",
                     tool="wapiti", tool_version=res.tool_version, target=req.target_url,
                     executed_command=res.command_str, summary=f"Findings={len(w_findings)}, exit={res.exit_code}",
+                    raw_output=(res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""),
                 )
                 for wf in w_findings:
                     self.findings.upsert_finding(
@@ -4429,6 +4459,7 @@ class ScanOrchestrator:
                     executed_command=ex.command_str,
                     file_path=bh_res["output_dir"],
                     summary=f"Files={parsed.get('files_parsed', 0)}, findings={len(parsed.get('findings') or [])}",
+                    raw_output=(ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else ""),
                 )
                 f_cnt = 0
                 for bf in parsed.get("findings") or []:

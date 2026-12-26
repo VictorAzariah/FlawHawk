@@ -302,14 +302,19 @@ export function ApiAssessmentPage({
           </button>
 
           {selectedProjectId && (
-            <a
-              href={`/api/projects/${encodeURIComponent(selectedProjectId)}/reports/html?module=api`}
-              target="_blank"
-              rel="noreferrer"
-              className="px-3 py-2 rounded bg-[#101010] border border-zinc-800 text-cyan-300 hover:border-cyan-600"
-            >
-              Download API HTML Report
-            </a>
+            <div className="inline-flex flex-wrap gap-1.5">
+              {(['html', 'docx', 'pdf'] as const).map((fmt) => (
+                <a
+                  key={fmt}
+                  href={`/api/projects/${encodeURIComponent(selectedProjectId)}/reports/${fmt}?module=api`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3 py-2 rounded bg-[#101010] border border-zinc-800 hover:border-cyan-600 text-cyan-300 uppercase text-[11px] font-semibold"
+                >
+                  API {fmt}
+                </a>
+              ))}
+            </div>
           )}
         </div>
       </div>

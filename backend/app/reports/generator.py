@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 
 from app.config import APP_NAME, APP_SUBTITLE, APP_TAGLINE, APP_VERSION, DATA_DIR, REPORTS_DIR, SCREENSHOTS_DIR, ensure_data_directories
 from app.core.database import Database, row_to_dict, rows_to_dicts, utcnow_iso
+from app.core.output_filter import classify_output_line, clean_tool_output, count_output_highlights, extract_command_from_raw, strip_ansi_and_ctrl
 from app.core.scope_engine import ScopeEngine
 from app.core.security import SecretVault, redact_secrets
 from app.core.severity_engine import SEVERITY_ORDER
@@ -107,8 +108,170 @@ _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
+_MODULE_META: Dict[str, Dict[str, Any]] = {
+    "combined": {"title": "Combined VAPT Security Assessment Report", "accent": "#0e7490", "hero_grad": "linear-gradient(135deg, #0f172a 0%, #1e1b4b 52%, #0c4a6e 100%)"},
+    "web": {"title": "Web Application Security Assessment Report", "accent": "#0284c7", "hero_grad": "linear-gradient(135deg, #0f172a 0%, #0c4a6e 55%, #164e63 100%)"},
+    "api": {"title": "API Security Assessment Report", "accent": "#4f46e5", "hero_grad": "linear-gradient(135deg, #0f172a 0%, #312e81 55%, #1e3a8a 100%)"},
+    "network": {"title": "Network & Service Posture Assessment Report", "accent": "#0f766e", "hero_grad": "linear-gradient(135deg, #0f172a 0%, #134e4a 55%, #0e7490 100%)"},
+    "cloud": {"title": "Cloud, Container & IaC Security Report", "accent": "#7c3aed", "hero_grad": "linear-gradient(135deg, #0f172a 0%, #4c1d95 55%, #3730a3 100%)"},
+    "redteam": {"title": "Red Team Reconnaissance & Attack Surface Report", "accent": "#b91c1c", "hero_grad": "linear-gradient(135deg, #0f172a 0%, #450a0a 52%, #312e81 100%)"},
+}
+
+_MODULE_TOOL_SETS: Dict[str, set] = {
+    "web": {"pathplunderer", "gobuster", "feroxbuster", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "sqlmap", "ghauri", "wpscan", "zap", "httpx", "wayback_cdx", "flawhawk_js_analyzer", "js_analyzer", "web_assessor", "html_form", "builtin_crawler", "nmap", "sslscan", "testssl"},
+    "api": {"offat", "kiterunner", "arjun", "schemathesis", "pynt", "api_assessor", "katana", "nuclei", "httpx", "wapiti", "wayback_cdx", "flawhawk_js_analyzer", "param_classifier", "js_analyzer"},
+    "network": {"nmap", "sslscan", "testssl", "ssh-audit", "ssh_audit", "smbclient", "rpcclient", "ldapsearch", "snmpwalk", "showmount", "rpcinfo", "netexec", "nxc", "enum4linux", "enum4linux-ng", "network_assessor", "version_intel", "searchsploit", "surface-ip-inventory", "nuclei"},
+    "cloud": {"trivy", "prowler", "cloud_enum", "cloudenum", "lazys3", "gcloud", "cloud_assessor"},
+    "redteam": {"endpointgalaxy", "endpoint_galaxy", "subfinder", "dnsx", "amass", "surface-ip-inventory", "bloodhound", "bloodhound_python", "netexec", "nxc", "enum4linux", "enum4linux-ng", "smbclient", "rpcclient", "ldapsearch", "nmap", "nuclei", "wapiti", "katana", "whatweb", "nikto", "httpx", "pathplunderer", "dns_audit", "searchsploit"},
+}
+
+
+def _norm_module_key(module: Optional[str]) -> str:
+    m = (module or "combined").strip().lower()
+    if m in ("", "all", "combined"):
+        return "combined"
+    if m in ("red_team", "red-team", "recon"):
+        return "redteam"
+    return m if m in _MODULE_META else "combined"
+
+
+def _canon_tool_name(name: str) -> str:
+    low = (name or "unknown").strip().lower()
+    if low.startswith("pathplunderer"):
+        return "pathplunderer"
+    if low.startswith("endpointgalaxy") or low.startswith("endpoint_galaxy"):
+        return "endpointgalaxy"
+    if low.startswith("katana"):
+        return "katana"
+    return low
+
+
+def _tool_matches_module(tool_name: str, module: Optional[str]) -> bool:
+    mk = _norm_module_key(module)
+    if mk == "combined":
+        return True
+    allowed = _MODULE_TOOL_SETS.get(mk, set())
+    ck = _canon_tool_name(tool_name)
+    base = ck.split(" ", 1)[0].split("+", 1)[0].strip()
+    return ck in allowed or base in allowed or any(tok in ck for tok in allowed)
+
+
+def _task_matches_module(task: Dict[str, Any], module: Optional[str]) -> bool:
+    mk = _norm_module_key(module)
+    if mk == "combined":
+        return True
+    mode_low = str(task.get("mode") or "").lower()
+    tool_low = str(task.get("tool") or "").lower()
+    if mk == "web":
+        return any(k in mode_low for k in ("web", "mode_3", "param_min", "wapiti", "sqli")) or _tool_matches_module(tool_low, mk)
+    if mk == "api":
+        return any(k in mode_low for k in ("api", "offat", "kiterunner", "schemathesis", "pynt", "param_min")) or _tool_matches_module(tool_low, mk)
+    if mk == "network":
+        return any(k in mode_low for k in ("network", "mode_1", "mode_2", "ad_audit", "version", "tls", "ssh", "nmap")) or _tool_matches_module(tool_low, mk)
+    if mk == "cloud":
+        return any(k in mode_low for k in ("cloud", "trivy", "prowler", "iac")) or _tool_matches_module(tool_low, mk)
+    if mk == "redteam":
+        return any(k in mode_low for k in ("redteam", "red_team", "recon", "surface", "bloodhound", "endpoint", "network")) or _tool_matches_module(tool_low, mk)
+    return True
+
+
+def _render_html_raw_lines(raw_text: str, tool: str = "") -> str:
+    """Render raw tool output lines with semantic vulnerability/warning/info/cmd highlighting."""
+    out_parts: List[str] = []
+    for ln in clean_tool_output(raw_text or "", strip_flawhawk_telemetry=True).splitlines():
+        esc = html.escape(ln)
+        cls = classify_output_line(ln, tool=tool)
+        if cls == "vuln":
+            out_parts.append(f'<span class="hl-vuln">{esc}</span>')
+        elif cls == "warn":
+            out_parts.append(f'<span class="hl-warn">{esc}</span>')
+        elif cls == "info":
+            out_parts.append(f'<span class="hl-info">{esc}</span>')
+        elif cls == "cmd":
+            out_parts.append(f'<span class="hl-cmd">{esc}</span>')
+        else:
+            out_parts.append(esc)
+    return "\n".join(out_parts)
+
+
+def _docx_shade_paragraph(paragraph: Any, hex_color: str) -> None:
+    pPr = paragraph._p.get_or_add_pPr()
+    pPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{hex_color.lstrip("#")}"/>'))
+
+
+def _docx_append_highlighted_raw(doc: Any, raw_text: str, tool: str = "") -> None:
+    """Emit full raw output into DOCX, shading vulnerable/warning/info/cmd lines distinctly."""
+    styles = {
+        "vuln": ("FEE2E2", RGBColor(153, 27, 27), True),
+        "warn": ("FEF3C7", RGBColor(146, 64, 14), False),
+        "info": ("E0F2FE", RGBColor(7, 89, 133), False),
+        "cmd": ("DBEAFE", RGBColor(30, 64, 175), True),
+    }
+    buf: List[str] = []
+
+    def _flush_normal() -> None:
+        if not buf:
+            return
+        joined = "\n".join(buf)
+        buf.clear()
+        for start in range(0, len(joined), 18000):
+            p = doc.add_paragraph(joined[start:start + 18000])
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(0)
+            for r in p.runs:
+                r.font.name = "Courier New"
+                r.font.size = Pt(6.8)
+
+    for ln in clean_tool_output(raw_text or "", strip_flawhawk_telemetry=True).splitlines():
+        cls = classify_output_line(ln, tool=tool)
+        if cls in styles:
+            _flush_normal()
+            bg_hex, fg_rgb, is_bold = styles[cls]
+            p = doc.add_paragraph(ln[:18000])
+            p.paragraph_format.space_before = Pt(0.5)
+            p.paragraph_format.space_after = Pt(0.5)
+            _docx_shade_paragraph(p, bg_hex)
+            for r in p.runs:
+                r.font.name = "Courier New"
+                r.font.size = Pt(6.8)
+                r.font.color.rgb = fg_rgb
+                r.font.bold = is_bold
+        else:
+            buf.append(ln)
+    _flush_normal()
+
+
+def _build_pdf_raw_flowables(raw_text: str, tool: str, style_map: Dict[str, ParagraphStyle], width: int = 114) -> List[Any]:
+    """Emit full wrapped raw tool output into ReportLab flowables with color-coded vulnerable lines."""
+    import textwrap
+    flows: List[Any] = []
+    cur_cls: Optional[str] = None
+    cur_lines: List[str] = []
+
+    def _flush() -> None:
+        nonlocal cur_cls, cur_lines
+        if not cur_lines:
+            return
+        st = style_map.get(cur_cls or "", style_map[""])
+        flows.append(Preformatted("\n".join(cur_lines), st))
+        cur_lines = []
+
+    for ln in clean_tool_output(raw_text or "", strip_flawhawk_telemetry=True).splitlines():
+        cls = classify_output_line(ln, tool=tool)
+        wrapped = textwrap.wrap(ln, width=width, replace_whitespace=False, drop_whitespace=False) or [""]
+        if cls != cur_cls or len(cur_lines) >= 60:
+            _flush()
+            cur_cls = cls
+        for wl in wrapped:
+            if len(cur_lines) >= 60:
+                _flush()
+                cur_cls = cls
+            cur_lines.append(wl)
+    _flush()
+    return flows
+
+
 def _clean_text_output(text: str) -> str:
-    from app.core.output_filter import clean_tool_output
     return clean_tool_output(text or "", strip_flawhawk_telemetry=True)
 
 
@@ -230,7 +393,7 @@ class ReportGenerator:
         return out
 
     def _scrub(self, text: Any) -> str:
-        return redact_secrets(str(text or ""), self._active_secrets_list())
+        return strip_ansi_and_ctrl(redact_secrets(str(text or ""), self._active_secrets_list()), strip_cr=False)
 
     @staticmethod
     def _safe_screenshot_path(raw_path: str) -> Optional[Path]:
@@ -312,7 +475,13 @@ class ReportGenerator:
             ep_rows = rows_to_dicts(conn.execute("SELECT * FROM discovered_endpoints WHERE project_id = ? ORDER BY updated_at DESC, url ASC LIMIT 1000", (project_id,)).fetchall())
             tool_states = rows_to_dicts(conn.execute("SELECT * FROM tool_states").fetchall())
 
-        findings = [f for f in findings if self._matches_module(f, module)]
+        mod_key = _norm_module_key(module)
+        mod_meta = _MODULE_META[mod_key]
+        findings = [f for f in findings if self._matches_module(f, mod_key)]
+        if mod_key != "combined":
+            evidence_rows = [ev for ev in evidence_rows if _tool_matches_module(str(ev.get("tool") or ""), mod_key)]
+            ep_rows = [r for r in ep_rows if _tool_matches_module(str(r.get("source") or ""), mod_key)]
+            tasks = [t for t in tasks if _task_matches_module(t, mod_key)]
         # Deduplicate findings across reruns by normalized fingerprint (keep highest severity / latest)
         dedup_f_map: Dict[str, Dict[str, Any]] = {}
         for f in findings:
@@ -458,17 +627,19 @@ class ReportGenerator:
         raw_tool_outputs: List[Dict[str, Any]] = []
         for ev in clean_evidence:
             if ev["raw_output"]:
+                cmd_resolved = ev["executed_command"] or extract_command_from_raw(ev["raw_output"])
                 raw_tool_outputs.append({
                     "tool": ev["tool"] or "tool",
                     "target": ev["target"],
-                    "command": ev["executed_command"],
+                    "command": cmd_resolved,
                     "created_at": ev["created_at"],
                     "raw_output": ev["raw_output"],
                 })
         if not raw_tool_outputs and tasks:
             try:
-                t_ids = [t["id"] for t in tasks[:3]]
+                t_ids = [t["id"] for t in tasks[:5]]
                 by_t_bucket: Dict[str, List[str]] = {}
+                cmd_by_bucket: Dict[str, str] = {}
                 with self.db.connection() as conn:
                     for tid in t_ids:
                         lrows = conn.execute(
@@ -480,33 +651,56 @@ class ReportGenerator:
                             msg = str(lr["message"] or "")
                             low = msg.lower()
                             if "executing:" in low:
-                                for cand_t in ("nmap", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "subfinder", "dnsx", "sqlmap", "ghauri"):
+                                for cand_t in ("nmap", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "subfinder", "dnsx", "sqlmap", "ghauri", "prowler", "trivy", "bloodhound", "surface-ip-inventory", "ssh-audit", "sslscan", "smbclient", "rpcclient", "ldapsearch", "snmpwalk", "showmount", "rpcinfo"):
                                     if f"/{cand_t}" in low or f" {cand_t} " in low:
                                         cur_tool = cand_t
                                         break
+                                if cur_tool not in cmd_by_bucket:
+                                    cmd_by_bucket[cur_tool] = msg.split(":", 1)[1].strip() if ":" in msg else msg
                             elif "pathplunderer" in low:
                                 cur_tool = "pathplunderer"
+                                if cur_tool not in cmd_by_bucket and "running bundled" in low and ":" in msg:
+                                    cmd_by_bucket[cur_tool] = msg.split(":", 1)[1].strip()
                             elif "passive archive intel" in low:
                                 cur_tool = "wayback_cdx"
                             by_t_bucket.setdefault(cur_tool, []).append(f"[{str(lr['timestamp'])[11:19]}] [{lr['level']}] {self._scrub(msg)}")
                 for tk_name, lines in by_t_bucket.items():
-                    if lines:
+                    if mod_key != "combined" and tk_name != "general" and not _tool_matches_module(tk_name, mod_key):
+                        continue
+                    cleaned_raw = _clean_text_output("\n".join(lines))
+                    if cleaned_raw:
+                        cmd_resolved = cmd_by_bucket.get(tk_name) or extract_command_from_raw(cleaned_raw)
                         raw_tool_outputs.append({
                             "tool": tk_name,
                             "target": self._scrub(project["name"]),
-                            "command": f"(recovered from task_logs)",
+                            "command": self._scrub(cmd_resolved),
                             "created_at": "",
-                            "raw_output": _clean_text_output("\n".join(lines)),
+                            "raw_output": cleaned_raw,
                         })
             except Exception:
                 pass
 
+        # Enrich every raw tool output with resolved command and highlight counts
+        task_cmd_by_tool: Dict[str, str] = {}
+        for t in tasks:
+            if t.get("executed_command"):
+                task_cmd_by_tool.setdefault(_canon_tool_name(str(t.get("tool") or "")), self._scrub(t["executed_command"]))
+        total_hl_vuln = 0
+        total_hl_warn = 0
+        for ro in raw_tool_outputs:
+            if not ro.get("command") or str(ro.get("command")).startswith("(recovered"):
+                ro["command"] = (
+                    extract_command_from_raw(ro["raw_output"])
+                    or task_cmd_by_tool.get(_canon_tool_name(ro["tool"]), "")
+                )
+            hl = count_output_highlights(ro["raw_output"], tool=ro["tool"])
+            ro["highlights"] = hl
+            total_hl_vuln += hl["vuln"]
+            total_hl_warn += hl["warn"]
+
         # Build unified All Tools Results Matrix (collapse versioned source aliases like pathplunderer_v4.3 -> pathplunderer)
         def _canon_tool(name: str) -> str:
-            low = (name or "unknown").strip().lower()
-            if low.startswith("pathplunderer"):
-                return "pathplunderer"
-            return low
+            return _canon_tool_name(name)
 
         ts_map = {_canon_tool(str(t["tool_name"])): t for t in tool_states if t.get("tool_name")}
         ev_by_tool: Dict[str, List[Dict[str, Any]]] = {}
@@ -521,19 +715,25 @@ class ReportGenerator:
             ck = _canon_tool(tk_raw)
             f_by_canon[ck] = f_by_canon.get(ck, 0) + v
 
+        active_ts_keys = {
+            k for k, v in ts_map.items()
+            if v.get("last_execution") and _tool_matches_module(k, mod_key)
+        }
         all_tool_keys = sorted(
             set(f_by_canon.keys())
             | set(ev_by_tool.keys())
             | set(ep_by_canon.keys())
-            | {k for k, v in ts_map.items() if v.get("last_execution")}
+            | {_canon_tool(ro["tool"]) for ro in raw_tool_outputs}
+            | active_ts_keys
         )
+        raw_cmd_by_canon = {_canon_tool(ro["tool"]): ro["command"] for ro in raw_tool_outputs if ro.get("command")}
         tool_results_matrix: List[Dict[str, Any]] = []
         for tk in all_tool_keys:
             evs = ev_by_tool.get(tk, [])
             st = ts_map.get(tk) or ts_map.get(tk.split("_", 1)[0]) or {}
             fcnt = f_by_canon.get(tk, 0)
             ecnt = ep_by_canon.get(tk, 0)
-            cmd_txt = evs[0]["executed_command"] if evs else ""
+            cmd_txt = (evs[0]["executed_command"] if evs and evs[0]["executed_command"] else "") or raw_cmd_by_canon.get(tk, "") or task_cmd_by_tool.get(tk, "")
             ver_txt = evs[0]["tool_version"] if evs else ""
             summary_txt = evs[0]["summary"] if evs else (
                 f"{fcnt} finding(s)" if fcnt else (f"{ecnt} endpoint(s)" if ecnt else "")
@@ -578,7 +778,12 @@ class ReportGenerator:
             "generator": f"{APP_NAME} v{APP_VERSION}",
             "organization": org_name,
             "run_filter": run_id or "All Runs",
-            "module_filter": module or "combined",
+            "module_filter": mod_key,
+            "module_meta": {
+                **mod_meta,
+                "show_pathplunderer": mod_key in ("combined", "web") or bool(dir_discovery_results),
+                "show_endpoints": mod_key in ("combined", "web", "api") or bool(clean_endpoints),
+            },
             "project": {
                 "id": project["id"],
                 "name": self._scrub(project["name"]),
@@ -604,6 +809,8 @@ class ReportGenerator:
                 "noisy_endpoints_filtered": len(all_endpoints) - len(clean_endpoints),
                 "dir_discovery_count": len(dir_discovery_results),
                 "tools_count": len(tool_results_matrix),
+                "highlighted_vuln_lines": total_hl_vuln,
+                "highlighted_warn_lines": total_hl_warn,
                 "severity_distribution": sev_counts,
                 "runs_count": len(runs),
                 "assessment_dates": [r["started_at"] for r in runs[:10]],
@@ -664,7 +871,7 @@ class ReportGenerator:
                 f"<td style='text-align:center'><strong>{tr['endpoints_count']}</strong></td>"
                 f"<td style='text-align:center'><strong>{tr['artifacts_count']}</strong></td>"
                 f"<td>{html.escape(tr['summary'] or '—')}</td>"
-                f"<td><code class='cmd-inline'>{html.escape((tr['command'] or '—')[:180])}</code></td>"
+                f"<td><code class='cmd-inline'>{html.escape(tr['command'] or '—')}</code></td>"
                 f"</tr>"
             )
 
@@ -745,24 +952,40 @@ class ReportGenerator:
             for a in data["assets"]
         )
         ev_rows_html = "".join(
-            f"<tr><td><span class='tool-chip'>{html.escape(ev['tool'])}</span></td><td>{html.escape(ev['artifact_type'])}</td><td class='mono-sm'>{html.escape(ev['target'])}</td><td>{html.escape(ev['summary'])}</td><td><code class='cmd-inline'>{html.escape((ev['executed_command'] or '-')[:180])}</code></td></tr>"
+            f"<tr><td><span class='tool-chip'>{html.escape(ev['tool'])}</span></td><td>{html.escape(ev['artifact_type'])}</td><td class='mono-sm'>{html.escape(ev['target'])}</td><td>{html.escape(ev['summary'])}</td><td><code class='cmd-inline'>{html.escape(ev['executed_command'] or '-')}</code></td></tr>"
             for ev in data["evidence_artifacts"]
         )
         tasks_rows = "".join(
-            f"<tr><td class='mono-sm'>{html.escape(t['id'])}</td><td>{html.escape(t['mode'])}</td><td><span class='tool-chip'>{html.escape(t['tool'])}</span></td><td>{html.escape(t['tool_version'] or '-')}</td><td><span class='pill {'pill-ok' if t['status']=='completed' else 'pill-amber'}'>{html.escape(t['status'])}</span></td><td><code class='cmd-inline'>{html.escape((t['executed_command'] or '-')[:180])}</code></td></tr>"
+            f"<tr><td class='mono-sm'>{html.escape(t['id'])}</td><td>{html.escape(t['mode'])}</td><td><span class='tool-chip'>{html.escape(t['tool'])}</span></td><td>{html.escape(t['tool_version'] or '-')}</td><td><span class='pill {'pill-ok' if t['status']=='completed' else 'pill-amber'}'>{html.escape(t['status'])}</span></td><td><code class='cmd-inline'>{html.escape(t['executed_command'] or '-')}</code></td></tr>"
             for t in data["tasks"]
         )
-        raw_outputs_html = "".join(
-            f"<details class='raw-block' open><summary><span class='tool-chip'>{html.escape(ro['tool'])}</span> "
-            f"<strong>{html.escape(ro['target'])}</strong> "
-            f"<span class='muted'>({len(ro['raw_output'].splitlines()):,} lines &bull; {len(ro['raw_output']):,} chars)</span>"
-            f"{' • ' + html.escape(ro['created_at']) if ro['created_at'] else ''}</summary>"
-            f"{'<div class=\"muted\" style=\"margin:6px 0\"><code>' + html.escape(ro['command']) + '</code></div>' if ro['command'] else ''}"
-            f"<pre>{html.escape(ro['raw_output'])}</pre></details>"
-            for ro in (data.get("raw_tool_outputs") or [])
-        )
+        raw_outputs_parts: List[str] = []
+        for ro in (data.get("raw_tool_outputs") or []):
+            hl = ro.get("highlights") or {}
+            badges = ""
+            if hl.get("vuln"):
+                badges += f"<span class='pill pill-rose'>{hl['vuln']} vuln</span> "
+            if hl.get("warn"):
+                badges += f"<span class='pill pill-amber'>{hl['warn']} check</span> "
+            if hl.get("info"):
+                badges += f"<span class='pill pill-cyan'>{hl['info']} open</span> "
+            cmd_bar = (
+                f"<div class='cmd-banner'><span class='cmd-lbl'>CMD USED</span><code>{html.escape(ro['command'])}</code></div>"
+                if ro.get("command")
+                else "<div class='cmd-banner cmd-banner-empty'><span class='cmd-lbl'>CMD USED</span><code>(not recorded for this legacy artifact)</code></div>"
+            )
+            raw_outputs_parts.append(
+                f"<details class='raw-block' open><summary><span class='tool-chip'>{html.escape(ro['tool'])}</span> "
+                f"<strong>{html.escape(ro['target'])}</strong> "
+                f"<span class='muted'>({len(ro['raw_output'].splitlines()):,} lines &bull; {len(ro['raw_output']):,} chars)</span> "
+                f"{badges}"
+                f"{' &bull; <span class=\"muted\">' + html.escape(ro['created_at']) + '</span>' if ro['created_at'] else ''}</summary>"
+                f"{cmd_bar}"
+                f"<pre class='raw-pre'>{_render_html_raw_lines(ro['raw_output'], tool=ro['tool'])}</pre></details>"
+            )
+        raw_outputs_html = "".join(raw_outputs_parts)
         appendices_html = "".join(
-            f"<div class='appendix-block'><div class='appendix-hdr'><strong>{html.escape(t['id'])}</strong> &bull; {html.escape(t['target'])} &bull; <span class='muted'>{html.escape(t['started_at'])}</span></div><pre>{html.escape(_clean_text_output(t['stdout_tail'] or ''))}</pre></div>"
+            f"<div class='appendix-block'><div class='appendix-hdr'><strong>{html.escape(t['id'])}</strong> &bull; {html.escape(t['target'])} &bull; <span class='muted'>{html.escape(t['started_at'])}</span></div><pre>{_render_html_raw_lines(t['stdout_tail'] or '', tool=t['tool'])}</pre></div>"
             for t in data["tasks"] if t["stdout_tail"]
         )
 
@@ -771,12 +994,46 @@ class ReportGenerator:
             for src, cnt in sorted(data["endpoint_counts_by_source"].items(), key=lambda kv: -kv[1])
         )
 
+        mod_meta = data["module_meta"]
+        show_pp = bool(mod_meta.get("show_pathplunderer"))
+        show_ep = bool(mod_meta.get("show_endpoints"))
+        hero_grad = mod_meta["hero_grad"]
+        report_title = f"{APP_NAME} — {mod_meta['title']}"
+        pp_nav = f'<a href="#pathplunderer">3. PathPlunderer &amp; Dir Discovery ({data["summary"]["dir_discovery_count"]})</a>' if show_pp else ""
+        ep_nav = f'<a href="#endpoints">4. Endpoints &amp; Params ({data["summary"]["clean_endpoints"]})</a>' if show_ep else ""
+        pp_section_html = f"""
+  <section id="pathplunderer">
+    <h2><span class="sec-num">3</span> PathPlunderer &amp; Directory Discovery Results</h2>
+    <div class="highlight-box">
+      <strong>Manual Verification View:</strong> All directories and files discovered by <strong>PathPlunderer</strong> (and Gobuster/Feroxbuster fallbacks) are listed below with live HTTP status codes and clickable links.
+      Paths marked <em>Sensitive / Check</em> should be verified manually for exposure, directory listing, or legacy extensions.
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Discovered Path URL</th><th>HTTP Status</th><th>Tool / Source</th><th>Classification</th></tr></thead>
+        <tbody>{dir_rows or '<tr><td colspan="4">No PathPlunderer or directory discovery paths recorded yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </section>""" if show_pp else ""
+        ep_section_html = f"""
+  <section id="endpoints">
+    <h2><span class="sec-num">4</span> Discovered Endpoints &amp; Suspected Parameters</h2>
+    <p class="muted">Showing all {len(data['endpoints'])} clean, deduplicated endpoints ({data['summary']['noisy_endpoints_filtered']} noisy/oversized archive fuzz strings filtered out). Working 2xx/3xx and parameterized endpoints appear first.</p>
+    <div style="margin-bottom:10px">{ep_source_pills}</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Endpoint URL</th><th>Method</th><th>Source</th><th>Status</th><th>Parameters</th><th>Suspected Review Categories</th></tr></thead>
+        <tbody>{ep_rows_html or '<tr><td colspan="6">No endpoints recorded yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </section>""" if show_ep else ""
+
         html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>FlawHawk Security Assessment Report — {html.escape(data['project']['name'])}</title>
+<title>{html.escape(report_title)} — {html.escape(data['project']['name'])}</title>
 <style>
   :root {{
     --bg: #050811;
@@ -795,7 +1052,7 @@ class ReportGenerator:
   * {{ box-sizing: border-box; }}
   body {{ font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; line-height: 1.55; }}
   .container {{ max-width: 1220px; margin: 0 auto; }}
-  .hero {{ background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 52%, #0c4a6e 100%); border: 1px solid #334155; border-radius: 16px; padding: 32px; margin-bottom: 18px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }}
+  .hero {{ background: {hero_grad}; border: 1px solid #334155; border-radius: 16px; padding: 32px; margin-bottom: 18px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }}
   .hero-top {{ display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }}
   .hero h1 {{ margin: 0; font-size: 28px; color: #f8fafc; letter-spacing: -0.02em; }}
   .hero-sub {{ color: #cbd5e1; margin: 8px 0 14px; font-size: 13px; }}
@@ -875,7 +1132,16 @@ class ReportGenerator:
   .appendix-hdr {{ font-size: 12px; color: #7dd3fc; margin-bottom: 4px; }}
   details.raw-block {{ background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 10px 14px; margin-bottom: 10px; }}
   details.raw-block summary {{ cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: #f8fafc; }}
-  details.raw-block pre {{ margin-top: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }}
+  details.raw-block pre {{ margin-top: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }}
+  .cmd-banner {{ display: flex; align-items: flex-start; gap: 10px; margin: 8px 0 4px; padding: 8px 10px; border-radius: 7px; background: rgba(14,165,233,0.12); border: 1px solid rgba(56,189,248,0.38); }}
+  .cmd-banner-empty {{ opacity: 0.72; }}
+  .cmd-lbl {{ flex-shrink: 0; font-size: 9.5px; font-weight: 800; letter-spacing: 0.06em; padding: 2px 6px; border-radius: 4px; background: #0284c7; color: #f0f9ff; }}
+  .cmd-banner code {{ font-family: ui-monospace, monospace; font-size: 11px; color: #bae6fd; word-break: break-all; }}
+  .hl-legend {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; font-size: 11px; }}
+  .hl-vuln {{ display: block; background: rgba(239,68,68,0.22); border-left: 3px solid #ef4444; color: #fecaca; padding: 1px 6px; margin: 1px -6px; border-radius: 2px; font-weight: 600; }}
+  .hl-warn {{ display: block; background: rgba(245,158,11,0.17); border-left: 3px solid #f59e0b; color: #fde68a; padding: 1px 6px; margin: 1px -6px; border-radius: 2px; }}
+  .hl-info {{ display: block; background: rgba(14,165,233,0.15); border-left: 3px solid #38bdf8; color: #bae6fd; padding: 1px 6px; margin: 1px -6px; border-radius: 2px; }}
+  .hl-cmd {{ display: block; background: rgba(59,130,246,0.16); border-left: 3px solid #60a5fa; color: #bfdbfe; padding: 1px 6px; margin: 1px -6px; border-radius: 2px; font-weight: 600; }}
   @media (max-width: 820px) {{ .charts-grid {{ grid-template-columns: 1fr; }} }}
   @media print {{
     body {{ background: #fff; color: #0f172a; padding: 0; }}
@@ -883,6 +1149,10 @@ class ReportGenerator:
     section, .finding-card, .chart-card, .kpi {{ background: #fff !important; color: #0f172a !important; border-color: #cbd5e1 !important; }}
     .nav-pills {{ display: none; }}
     pre, .cmd-inline {{ background: #f1f5f9 !important; color: #0f172a !important; border-color: #cbd5e1 !important; }}
+    .hl-vuln {{ background: #fee2e2 !important; color: #991b1b !important; }}
+    .hl-warn {{ background: #fef3c7 !important; color: #92400e !important; }}
+    .hl-info {{ background: #e0f2fe !important; color: #075985 !important; }}
+    .hl-cmd {{ background: #dbeafe !important; color: #1e40af !important; }}
     .url-link {{ color: #0369a1 !important; }}
     * {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
   }}
@@ -894,7 +1164,7 @@ class ReportGenerator:
     <div class="hero-top">
       <img width="50" height="50" src="data:image/png;base64,{FLAWHAWK_LOGO_B64}" alt="FlawHawk" style="border-radius:12px;display:block;border:1px solid rgba(255,255,255,0.2)"/>
       <div>
-        <h1>{html.escape(APP_NAME)} Security Assessment Report</h1>
+        <h1>{html.escape(report_title)}</h1>
         <div class="hero-sub">{html.escape(APP_SUBTITLE)} &bull; {html.escape(APP_TAGLINE)} &bull; {html.escape(data['organization'])}</div>
       </div>
     </div>
@@ -910,8 +1180,8 @@ class ReportGenerator:
   <nav class="nav-pills">
     <a href="#exec">1. Executive Summary</a>
     <a href="#tools">2. All Tools Results ({data['summary']['tools_count']})</a>
-    <a href="#pathplunderer">3. PathPlunderer &amp; Dir Discovery ({data['summary']['dir_discovery_count']})</a>
-    <a href="#endpoints">4. Endpoints &amp; Params ({data['summary']['clean_endpoints']})</a>
+    {pp_nav}
+    {ep_nav}
     <a href="#findings">5. Findings ({data['summary']['total_findings']})</a>
     <a href="#assets">6. Assets &amp; Ports ({data['summary']['total_assets']})</a>
     <a href="#evidence">7. Evidence Artifacts ({len(data['evidence_artifacts'])})</a>
@@ -935,6 +1205,7 @@ class ReportGenerator:
       <div class="kpi k-info"><div class="num">{sev['informational']}</div><div class="lbl">Info</div></div>
       <div class="kpi k-path"><div class="num">{data['summary']['dir_discovery_count']}</div><div class="lbl">PathPlunderer</div></div>
       <div class="kpi k-ep"><div class="num">{data['summary']['clean_endpoints']}</div><div class="lbl">Clean URLs</div></div>
+      <div class="kpi k-crit"><div class="num">{data['summary']['highlighted_vuln_lines']}</div><div class="lbl">Vuln Lines</div></div>
       <div class="kpi"><div class="num">{data['summary']['tools_count']}</div><div class="lbl">Tools Run</div></div>
     </div>
 
@@ -961,31 +1232,8 @@ class ReportGenerator:
     </div>
   </section>
 
-  <section id="pathplunderer">
-    <h2><span class="sec-num">3</span> PathPlunderer &amp; Directory Discovery Results</h2>
-    <div class="highlight-box">
-      <strong>Manual Verification View:</strong> All directories and files discovered by <strong>PathPlunderer</strong> (and Gobuster/Feroxbuster fallbacks) are listed below with live HTTP status codes and clickable links.
-      Paths marked <em>Sensitive / Check</em> should be verified manually for exposure, directory listing, or legacy extensions.
-    </div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Discovered Path URL</th><th>HTTP Status</th><th>Tool / Source</th><th>Classification</th></tr></thead>
-        <tbody>{dir_rows or '<tr><td colspan="4">No PathPlunderer or directory discovery paths recorded yet.</td></tr>'}</tbody>
-      </table>
-    </div>
-  </section>
-
-  <section id="endpoints">
-    <h2><span class="sec-num">4</span> Discovered Endpoints &amp; Suspected Parameters</h2>
-    <p class="muted">Showing all {len(data['endpoints'])} clean, deduplicated endpoints ({data['summary']['noisy_endpoints_filtered']} noisy/oversized archive fuzz strings filtered out). Working 2xx/3xx and parameterized endpoints appear first.</p>
-    <div style="margin-bottom:10px">{ep_source_pills}</div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Endpoint URL</th><th>Method</th><th>Source</th><th>Status</th><th>Parameters</th><th>Suspected Review Categories</th></tr></thead>
-        <tbody>{ep_rows_html or '<tr><td colspan="6">No endpoints recorded yet.</td></tr>'}</tbody>
-      </table>
-    </div>
-  </section>
+  {pp_section_html}
+  {ep_section_html}
 
   <section id="findings">
     <h2><span class="sec-num">5</span> Detailed Technical Findings</h2>
@@ -1014,7 +1262,12 @@ class ReportGenerator:
 
   <section id="raw-outputs">
     <h2><span class="sec-num">8</span> Raw Tool Results (Full Manual Review)</h2>
-    <p class="muted">Click any tool block below to inspect its raw, secret-redacted output directly so you can manually review for any missed findings, headers, paths, or errors.</p>
+    <p class="muted">Each tool block shows the exact command used and its complete, noise-filtered, secret-redacted output with vulnerable lines highlighted for fast manual triage.</p>
+    <div class="hl-legend">
+      <span class="pill pill-rose">Red: Vulnerability / CVE / Secret / Critical-High</span>
+      <span class="pill pill-amber">Amber: Warning / Misconfig / Sensitive Path / Check</span>
+      <span class="pill pill-cyan">Blue: Open Port / Command Executed</span>
+    </div>
     {raw_outputs_html or '<p class="muted">No raw tool outputs recorded yet.</p>'}
   </section>
 
@@ -1043,23 +1296,26 @@ class ReportGenerator:
         out = output_path or (REPORTS_DIR / f"flawhawk_report_{project_id}{mod_sfx}{suffix}.docx")
 
         doc = Document()
-        title_p = doc.add_heading(f"{APP_NAME} Security Assessment Report ({data['module_filter'].upper()})", level=0)
+        mod_meta = data["module_meta"]
+        accent_hex = mod_meta["accent"].lstrip("#")
+        title_p = doc.add_heading(f"{APP_NAME} — {mod_meta['title']}", level=0)
         for r in title_p.runs:
-            r.font.color.rgb = RGBColor(14, 116, 144)
-        p_sub = doc.add_paragraph(f"{APP_TAGLINE} | {data['organization']} | Project: {data['project']['name']} | Generated: {data['generated_at']}")
+            r.font.color.rgb = RGBColor(int(accent_hex[0:2], 16), int(accent_hex[2:4], 16), int(accent_hex[4:6], 16))
+        p_sub = doc.add_paragraph(f"{APP_TAGLINE} | {data['organization']} | Project: {data['project']['name']} | Module: {data['module_filter'].upper()} | Generated: {data['generated_at']}")
         p_sub.runs[0].font.color.rgb = RGBColor(71, 85, 105)
 
         doc.add_heading("1. Executive Summary & Scope", level=1)
         sev = data["summary"]["severity_distribution"]
-        kpi_tbl = doc.add_table(rows=2, cols=7)
+        kpi_tbl = doc.add_table(rows=2, cols=8)
         _docx_set_table_borders(kpi_tbl, "94A3B8")
-        labels = ["Assets", "Findings", "Critical", "High", "Medium", "Low / Info", "PathPlunderer"]
+        labels = ["Assets", "Findings", "Critical", "High", "Medium", "Low / Info", "PathPlunderer", "Vuln Lines"]
         vals = [
             data["summary"]["total_assets"], data["summary"]["total_findings"],
             sev["critical"], sev["high"], sev["medium"],
             sev["low"] + sev["informational"], data["summary"]["dir_discovery_count"],
+            data["summary"]["highlighted_vuln_lines"],
         ]
-        bg_hdrs = ["0F172A", "0E7490", "B91C1C", "C2410C", "A16207", "0369A1", "047857"]
+        bg_hdrs = ["0F172A", "0E7490", "B91C1C", "C2410C", "A16207", "0369A1", "047857", "991B1B"]
         for i, (lbl, val, bg) in enumerate(zip(labels, vals, bg_hdrs)):
             c_top, c_bot = kpi_tbl.rows[0].cells[i], kpi_tbl.rows[1].cells[i]
             _docx_shade_cell(c_top, bg)
@@ -1079,9 +1335,9 @@ class ReportGenerator:
         )
 
         doc.add_heading("2. All Tools Results Summary", level=1)
-        ttbl = doc.add_table(rows=1, cols=6)
+        ttbl = doc.add_table(rows=1, cols=7)
         _docx_set_table_borders(ttbl)
-        for i, h in enumerate(["Tool", "Status", "Findings", "Endpoints", "Artifacts", "Summary"]):
+        for i, h in enumerate(["Tool", "Status", "Findings", "Endpoints", "Artifacts", "Summary", "Command Used"]):
             c = ttbl.rows[0].cells[i]
             _docx_shade_cell(c, "1E293B")
             r = c.paragraphs[0].add_run(h)
@@ -1092,41 +1348,44 @@ class ReportGenerator:
             rc[0].text, rc[1].text = tr["tool"], tr["status"]
             rc[2].text, rc[3].text, rc[4].text = str(tr["findings_count"]), str(tr["endpoints_count"]), str(tr["artifacts_count"])
             rc[5].text = (tr["summary"] or "-")[:120]
+            rc[6].text = tr["command"] or "-"
 
-        doc.add_heading("3. PathPlunderer & Directory Discovery Results", level=1)
-        dtbl = doc.add_table(rows=1, cols=4)
-        _docx_set_table_borders(dtbl)
-        for i, h in enumerate(["Discovered Path URL", "HTTP Status", "Tool / Source", "Classification"]):
-            c = dtbl.rows[0].cells[i]
-            _docx_shade_cell(c, "047857")
-            r = c.paragraphs[0].add_run(h)
-            r.font.bold = True
-            r.font.color.rgb = RGBColor(255, 255, 255)
-        if not data["dir_discovery_results"]:
-            rc = dtbl.add_row().cells
-            rc[0].text = "No PathPlunderer results recorded."
-        for d in data["dir_discovery_results"]:
-            rc = dtbl.add_row().cells
-            rc[0].text = d["url"]
-            rc[1].text = str(d["status_code"] if d["status_code"] is not None else "-")
-            rc[2].text = d["source"]
-            rc[3].text = "Sensitive / Check" if d["sensitive"] else "Directory"
+        if mod_meta.get("show_pathplunderer"):
+            doc.add_heading("3. PathPlunderer & Directory Discovery Results", level=1)
+            dtbl = doc.add_table(rows=1, cols=4)
+            _docx_set_table_borders(dtbl)
+            for i, h in enumerate(["Discovered Path URL", "HTTP Status", "Tool / Source", "Classification"]):
+                c = dtbl.rows[0].cells[i]
+                _docx_shade_cell(c, "047857")
+                r = c.paragraphs[0].add_run(h)
+                r.font.bold = True
+                r.font.color.rgb = RGBColor(255, 255, 255)
+            if not data["dir_discovery_results"]:
+                rc = dtbl.add_row().cells
+                rc[0].text = "No PathPlunderer results recorded."
+            for d in data["dir_discovery_results"]:
+                rc = dtbl.add_row().cells
+                rc[0].text = d["url"]
+                rc[1].text = str(d["status_code"] if d["status_code"] is not None else "-")
+                rc[2].text = d["source"]
+                rc[3].text = "Sensitive / Check" if d["sensitive"] else "Directory"
 
-        doc.add_heading("4. Top Discovered Endpoints & Suspected Parameters", level=1)
-        etbl = doc.add_table(rows=1, cols=4)
-        _docx_set_table_borders(etbl)
-        for i, h in enumerate(["URL", "Source", "Status", "Params / Categories"]):
-            c = etbl.rows[0].cells[i]
-            _docx_shade_cell(c, "4338CA")
-            r = c.paragraphs[0].add_run(h)
-            r.font.bold = True
-            r.font.color.rgb = RGBColor(255, 255, 255)
-        for ep in data["endpoints"][:100]:
-            rc = etbl.add_row().cells
-            rc[0].text = ep["url"][:140]
-            rc[1].text = ep["source"]
-            rc[2].text = str(ep["status_code"] if ep["status_code"] is not None else "-")
-            rc[3].text = (", ".join(ep["parameters"]) + " " + " ".join(f"[{x}]" for x in ep["suspected_categories"])).strip() or "-"
+        if mod_meta.get("show_endpoints"):
+            doc.add_heading("4. Discovered Endpoints & Suspected Parameters", level=1)
+            etbl = doc.add_table(rows=1, cols=4)
+            _docx_set_table_borders(etbl)
+            for i, h in enumerate(["URL", "Source", "Status", "Params / Categories"]):
+                c = etbl.rows[0].cells[i]
+                _docx_shade_cell(c, "4338CA")
+                r = c.paragraphs[0].add_run(h)
+                r.font.bold = True
+                r.font.color.rgb = RGBColor(255, 255, 255)
+            for ep in data["endpoints"]:
+                rc = etbl.add_row().cells
+                rc[0].text = ep["url"]
+                rc[1].text = ep["source"]
+                rc[2].text = str(ep["status_code"] if ep["status_code"] is not None else "-")
+                rc[3].text = (", ".join(ep["parameters"]) + " " + " ".join(f"[{x}]" for x in ep["suspected_categories"])).strip() or "-"
 
         doc.add_heading("5. Detailed Technical Findings", level=1)
         if not data["findings"]:
@@ -1143,6 +1402,7 @@ class ReportGenerator:
                 f"Confidence: {f['confidence']} | CVSS: {cvss_str} | CWE: {f['cwe'] or '-'} | CVE: {f['cve'] or '-'}"
             )
             doc.add_paragraph(f"Summary & Impact: {f['technical_impact'] or f['description']}")
+            doc.add_paragraph(f"Command / Method: {f['assessment_method'] or '-'}")
             doc.add_paragraph(f"Evidence: {f['evidence'] or 'N/A'}")
             if f["screenshot_path"] and Path(f["screenshot_path"]).is_file():
                 doc.add_picture(f["screenshot_path"], width=Inches(5.5))
@@ -1167,14 +1427,23 @@ class ReportGenerator:
             doc.add_paragraph(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}", style="List Bullet")
 
         doc.add_heading("7. Complete Raw Tool Results (Manual Review)", level=1)
+        p_leg = doc.add_paragraph("Highlight key: Red = Vulnerability / CVE / Secret / High | Amber = Warning / Misconfig / Sensitive / Check | Blue = Open Port / Command Used")
+        p_leg.runs[0].font.size = Pt(8)
         for ro in (data.get("raw_tool_outputs") or []):
-            doc.add_heading(f"{ro['tool']} — {ro['target']} ({len((ro['raw_output'] or '').splitlines())} lines)", level=2)
-            raw_txt = _clean_text_output(ro["raw_output"] or "")
-            for line_chunk_start in range(0, len(raw_txt) or 1, 20000):
-                p_raw = doc.add_paragraph(raw_txt[line_chunk_start:line_chunk_start + 20000])
-                for r in p_raw.runs:
-                    r.font.name = "Courier New"
-                    r.font.size = Pt(7)
+            hl = ro.get("highlights") or {}
+            doc.add_heading(
+                f"{ro['tool']} — {ro['target']} ({len((ro['raw_output'] or '').splitlines())} lines | "
+                f"{hl.get('vuln', 0)} vuln, {hl.get('warn', 0)} check)",
+                level=2,
+            )
+            p_cmd = doc.add_paragraph(f"CMD USED: {ro.get('command') or '(not recorded for this legacy artifact)'}")
+            _docx_shade_paragraph(p_cmd, "DBEAFE")
+            for r in p_cmd.runs:
+                r.font.name = "Courier New"
+                r.font.size = Pt(7.5)
+                r.font.bold = True
+                r.font.color.rgb = RGBColor(30, 64, 175)
+            _docx_append_highlighted_raw(doc, ro["raw_output"] or "", tool=ro["tool"])
 
         doc.save(str(out))
         return out
@@ -1186,9 +1455,10 @@ class ReportGenerator:
         suffix = f"_{run_id}" if run_id else ""
         out = output_path or (REPORTS_DIR / f"flawhawk_report_{project_id}{mod_sfx}{suffix}.pdf")
 
-        doc = SimpleDocTemplate(str(out), pagesize=LETTER, title=f"FlawHawk Report - {data['project']['name']}", topMargin=36, bottomMargin=36, leftMargin=36, rightMargin=36)
+        mod_meta = data["module_meta"]
+        doc = SimpleDocTemplate(str(out), pagesize=LETTER, title=f"FlawHawk {mod_meta['title']} - {data['project']['name']}", topMargin=36, bottomMargin=36, leftMargin=36, rightMargin=36)
         styles = getSampleStyleSheet()
-        title_s = ParagraphStyle("FHTitle", parent=styles["Title"], textColor=colors.HexColor("#0e7490"), fontSize=18, spaceAfter=4)
+        title_s = ParagraphStyle("FHTitle", parent=styles["Title"], textColor=colors.HexColor(mod_meta["accent"]), fontSize=16.5, spaceAfter=4)
         h1 = ParagraphStyle("FHH1", parent=styles["Heading1"], textColor=colors.HexColor("#0f172a"), fontSize=13, spaceBefore=12, spaceAfter=6)
         h2 = ParagraphStyle("FHH2", parent=styles["Heading2"], textColor=colors.HexColor("#1e293b"), fontSize=10.5, spaceBefore=8, spaceAfter=3)
         body = ParagraphStyle("FHBody", parent=styles["BodyText"], fontSize=8.5, leading=11.5)
@@ -1196,32 +1466,32 @@ class ReportGenerator:
 
         sev = data["summary"]["severity_distribution"]
         story: List[Any] = [
-            Paragraph(f"{html.escape(APP_NAME)} Security Assessment Report ({html.escape(data['module_filter'].upper())})", title_s),
-            Paragraph(html.escape(f"{APP_TAGLINE} | {data['organization']} | Project: {data['project']['name']} | Generated {data['generated_at']}"), body),
+            Paragraph(html.escape(f"{APP_NAME} — {mod_meta['title']}"), title_s),
+            Paragraph(html.escape(f"{APP_TAGLINE} | {data['organization']} | Project: {data['project']['name']} | Module: {data['module_filter'].upper()} | Generated {data['generated_at']}"), body),
             Spacer(1, 8),
         ]
 
         kpi_tbl = Table(
             [
-                ["Assets", "Findings", "Critical", "High", "Medium", "Low/Info", "PathPlunderer", "Clean URLs"],
+                ["Assets", "Findings", "Critical", "High", "Medium", "Low/Info", "PathPlunderer", "Vuln Lines"],
                 [
                     str(data["summary"]["total_assets"]), str(data["summary"]["total_findings"]),
                     str(sev["critical"]), str(sev["high"]), str(sev["medium"]),
                     str(sev["low"] + sev["informational"]), str(data["summary"]["dir_discovery_count"]),
-                    str(data["summary"]["clean_endpoints"]),
+                    str(data["summary"]["highlighted_vuln_lines"]),
                 ],
             ],
             colWidths=[67] * 8,
         )
         kpi_tbl.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#0f172a")),
-            ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#0e7490")),
+            ("BACKGROUND", (1, 0), (1, 0), colors.HexColor(mod_meta["accent"])),
             ("BACKGROUND", (2, 0), (2, 0), colors.HexColor("#b91c1c")),
             ("BACKGROUND", (3, 0), (3, 0), colors.HexColor("#c2410c")),
             ("BACKGROUND", (4, 0), (4, 0), colors.HexColor("#a16207")),
             ("BACKGROUND", (5, 0), (5, 0), colors.HexColor("#0369a1")),
             ("BACKGROUND", (6, 0), (6, 0), colors.HexColor("#047857")),
-            ("BACKGROUND", (7, 0), (7, 0), colors.HexColor("#4338ca")),
+            ("BACKGROUND", (7, 0), (7, 0), colors.HexColor("#991b1b")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
             ("FONTSIZE", (0, 0), (-1, 0), 7.5),
@@ -1250,23 +1520,24 @@ class ReportGenerator:
         story.append(tm_tbl)
         story.append(Spacer(1, 8))
 
-        # Section 3: PathPlunderer & Directory Discovery
-        story.append(Paragraph("3. PathPlunderer & Directory Discovery Results", h1))
-        dd_rows = [["Discovered Path URL", "Status", "Source", "Classification"]]
-        for d in data["dir_discovery_results"][:80]:
-            dd_rows.append([d["url"][:70], str(d["status_code"] if d["status_code"] is not None else "-"), d["source"][:20], "Sensitive/Check" if d["sensitive"] else "Directory"])
-        if len(dd_rows) == 1:
-            dd_rows.append(["No PathPlunderer results recorded.", "-", "-", "-"])
-        dd_tbl = Table(dd_rows, repeatRows=1, colWidths=[290, 48, 108, 90])
-        dd_tbl.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#047857")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.2),
-            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#ecfdf5")]),
-        ]))
-        story.append(dd_tbl)
-        story.append(Spacer(1, 8))
+        # Section 3: PathPlunderer & Directory Discovery (when applicable)
+        if mod_meta.get("show_pathplunderer"):
+            story.append(Paragraph("3. PathPlunderer & Directory Discovery Results", h1))
+            dd_rows = [["Discovered Path URL", "Status", "Source", "Classification"]]
+            for d in data["dir_discovery_results"]:
+                dd_rows.append([d["url"][:70], str(d["status_code"] if d["status_code"] is not None else "-"), d["source"][:20], "Sensitive/Check" if d["sensitive"] else "Directory"])
+            if len(dd_rows) == 1:
+                dd_rows.append(["No PathPlunderer results recorded.", "-", "-", "-"])
+            dd_tbl = Table(dd_rows, repeatRows=1, colWidths=[290, 48, 108, 90])
+            dd_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#047857")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTSIZE", (0, 0), (-1, -1), 7.2),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#ecfdf5")]),
+            ]))
+            story.append(dd_tbl)
+            story.append(Spacer(1, 8))
 
         # Section 4: Detailed Technical Findings
         story.append(Paragraph("4. Detailed Technical Findings", h1))
@@ -1282,6 +1553,7 @@ class ReportGenerator:
                 f"Confidence: {f['confidence']} | CVSS: {cvss_str} | CWE: {f['cwe'] or '-'} | CVE: {f['cve'] or '-'}"
             ), body))
             story.append(Paragraph(html.escape(f"Impact: {f['technical_impact'] or f['description']}"), body))
+            story.append(Paragraph(html.escape(f"Command / Method: {f['assessment_method'] or '-'}"), mono))
             story.append(Paragraph(html.escape(f"Evidence: {f['evidence'] or 'N/A'}"), mono))
             if f["screenshot_path"] and Path(f["screenshot_path"]).is_file():
                 story.append(RLImage(f["screenshot_path"], width=420, height=220, kind="proportional"))
@@ -1306,12 +1578,28 @@ class ReportGenerator:
             story.append(Paragraph(html.escape(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}"), mono))
 
         story.append(Paragraph("6. Complete Raw Tool Results (Manual Review)", h1))
-        pdf_mono = ParagraphStyle("PdfRawMono", fontName="Courier", fontSize=6.2, leading=7.8, backColor=colors.HexColor("#f1f5f9"))
+        story.append(Paragraph("Highlight key: Red = Vulnerability / CVE / Secret / High | Amber = Warning / Misconfig / Sensitive / Check | Blue = Open Port / Command Used", body))
+        pdf_raw_styles = {
+            "": ParagraphStyle("PdfRawNormal", fontName="Courier", fontSize=6.1, leading=7.6, backColor=colors.HexColor("#f1f5f9"), textColor=colors.HexColor("#0f172a")),
+            "vuln": ParagraphStyle("PdfRawVuln", fontName="Courier-Bold", fontSize=6.1, leading=7.8, backColor=colors.HexColor("#fee2e2"), textColor=colors.HexColor("#991b1b")),
+            "warn": ParagraphStyle("PdfRawWarn", fontName="Courier", fontSize=6.1, leading=7.6, backColor=colors.HexColor("#fef3c7"), textColor=colors.HexColor("#92400e")),
+            "info": ParagraphStyle("PdfRawInfo", fontName="Courier", fontSize=6.1, leading=7.6, backColor=colors.HexColor("#e0f2fe"), textColor=colors.HexColor("#075985")),
+            "cmd": ParagraphStyle("PdfRawCmd", fontName="Courier-Bold", fontSize=6.1, leading=7.8, backColor=colors.HexColor("#dbeafe"), textColor=colors.HexColor("#1e40af")),
+        }
+        import textwrap as _tw
         for ro in (data.get("raw_tool_outputs") or []):
-            story.append(Paragraph(html.escape(f"{ro['tool']} — {ro['target']} ({len((ro['raw_output'] or '').splitlines())} lines | {ro['command'][:90]})"), h2))
-            for chunk in _wrap_for_pdf(ro["raw_output"] or "", width=118):
-                story.append(Preformatted(chunk, pdf_mono))
-                story.append(Spacer(1, 2))
+            hl = ro.get("highlights") or {}
+            story.append(Paragraph(html.escape(
+                f"{ro['tool']} — {ro['target']} ({len((ro['raw_output'] or '').splitlines())} lines | "
+                f"{hl.get('vuln', 0)} vuln, {hl.get('warn', 0)} check)"
+            ), h2))
+            cmd_line = f"CMD USED: {ro.get('command') or '(not recorded for this legacy artifact)'}"
+            cmd_wrapped = "\n".join(_tw.wrap(cmd_line, width=112, break_long_words=True, replace_whitespace=False) or [cmd_line])
+            story.append(Preformatted(cmd_wrapped, pdf_raw_styles["cmd"]))
+            story.append(Spacer(1, 2))
+            for flow in _build_pdf_raw_flowables(ro["raw_output"] or "", tool=ro["tool"], style_map=pdf_raw_styles, width=114):
+                story.append(flow)
+            story.append(Spacer(1, 5))
 
         doc.build(story)
         return out

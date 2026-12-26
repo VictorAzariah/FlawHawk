@@ -263,38 +263,55 @@ export function RedTeamPage({
             onChangeCustomToolArgs={setCustomToolArgs}
             onOpenHelp={onOpenHelp}
           />
-          <button
-            onClick={async () => {
-              setErr('')
-              try {
-                await api.launchRedTeam({
-                  project_id: selectedProjectId,
-                  primary_domain: rtPrimary,
-                  company_name: rtCompany,
-                  additional_domains: rtExtra.split(',').map((s) => s.trim()).filter(Boolean),
-                  company_ip_ranges: rtIpRanges.split(',').map((s) => s.trim()).filter(Boolean),
-                  approve_active_recon: rtActiveApprove,
-                  nmap_profile: rtNmapProfile,
-                  run_service_enum: rtServiceEnum,
-                  run_network_audit: rtNetAudit,
-                  run_web_discovery: rtWebDiscovery,
-                  run_web_assessment: rtWebAudit,
-                  run_dir_discovery: rtDirDiscovery,
-                  run_nuclei: rtNuclei,
-                  run_katana: rtKatana,
-                  risk_level: riskLevel,
-                  approve_high_risk_intrusive: approveHighRisk,
-                  custom_tool_args: customToolArgs,
-                })
-                onLaunched()
-              } catch (e) {
-                setErr((e as Error).message)
-              }
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-violet-600 hover:bg-violet-500 font-semibold text-white"
-          >
-            <Play className="w-3.5 h-3.5" /> Launch Red Team Reconnaissance
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={async () => {
+                setErr('')
+                try {
+                  await api.launchRedTeam({
+                    project_id: selectedProjectId,
+                    primary_domain: rtPrimary,
+                    company_name: rtCompany,
+                    additional_domains: rtExtra.split(',').map((s) => s.trim()).filter(Boolean),
+                    company_ip_ranges: rtIpRanges.split(',').map((s) => s.trim()).filter(Boolean),
+                    approve_active_recon: rtActiveApprove,
+                    nmap_profile: rtNmapProfile,
+                    run_service_enum: rtServiceEnum,
+                    run_network_audit: rtNetAudit,
+                    run_web_discovery: rtWebDiscovery,
+                    run_web_assessment: rtWebAudit,
+                    run_dir_discovery: rtDirDiscovery,
+                    run_nuclei: rtNuclei,
+                    run_katana: rtKatana,
+                    risk_level: riskLevel,
+                    approve_high_risk_intrusive: approveHighRisk,
+                    custom_tool_args: customToolArgs,
+                  })
+                  onLaunched()
+                } catch (e) {
+                  setErr((e as Error).message)
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-violet-600 hover:bg-violet-500 font-semibold text-white"
+            >
+              <Play className="w-3.5 h-3.5" /> Launch Red Team Reconnaissance
+            </button>
+            {selectedProjectId && (
+              <div className="inline-flex flex-wrap gap-1.5">
+                {(['html', 'docx', 'pdf'] as const).map((fmt) => (
+                  <a
+                    key={fmt}
+                    href={`/api/projects/${encodeURIComponent(selectedProjectId)}/reports/${fmt}?module=redteam`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-2 rounded bg-[#101010] border border-zinc-800 hover:border-rose-500 text-rose-300 uppercase text-[11px] font-semibold"
+                  >
+                    Red Team {fmt}
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="bg-[#0A0A0A] border border-zinc-800/90 rounded-lg p-5 space-y-3 text-xs">
