@@ -34,12 +34,12 @@ from app.adapters.sqli_adapter import SQLiAssessmentAdapter
 from app.adapters.surface_ip_adapter import SurfaceIpInventoryAdapter
 from app.adapters.wapiti_adapter import WapitiAdapter
 from app.adapters.web_tools import find_httpx_bin, find_wpscan_bin, split_safe_custom_args
-from app.config import REDIS_URL, detect_subdomain_wordlist
+from app.config import DATA_DIR, REDIS_URL, detect_subdomain_wordlist
 from app.core.database import Database, row_to_dict, utcnow_iso
 from app.core.rate_limiter import HostRateGovernor
 from app.core.risk_profiles import get_risk_profile, validate_cve_ids, validate_risk_request
 from app.core.scope_engine import ScopeEngine
-from app.core.security import SecretVault
+from app.core.security import SecretVault, redact_secrets
 from app.core.task_engine import TaskContext, TaskEngine
 from app.core.worker_bridge import drain_worker_logs, read_worker_telemetry, set_cancel_step
 from app.models.schemas import (
@@ -315,7 +315,7 @@ class ScanOrchestrator:
                     working_directory="/app",
                     tool_version=str(remote.get("tool_version", "")),
                     exit_code=int(remote.get("exit_code", 0)),
-                    stdout="",
+                    stdout=str(remote.get("raw_output", "")),
                     stderr="",
                     cancelled_by_user=bool(remote.get("cancelled_by_user", False)),
                 )
@@ -782,16 +782,30 @@ class ScanOrchestrator:
         target: str,
         executed_command: str,
         summary: str,
+        raw_output: str = "",
     ) -> None:
+        ev_id = f"ev-{uuid.uuid4().hex[:12]}"
+        file_path = ""
+        if raw_output and raw_output.strip():
+            try:
+                ev_dir = DATA_DIR / "evidence"
+                ev_dir.mkdir(parents=True, exist_ok=True)
+                safe_tool = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (tool or "tool"))[:40]
+                out_f = ev_dir / f"{ev_id}_{safe_tool}.txt"
+                clean_raw = redact_secrets(raw_output)[-100000:]
+                out_f.write_text(clean_raw, encoding="utf-8", errors="replace")
+                file_path = str(out_f)
+            except Exception:
+                file_path = ""
         with self.db.connection() as conn:
             conn.execute(
                 """
                 INSERT INTO evidence_artifacts (
-                    id, project_id, task_id, artifact_type, tool, tool_version, target, executed_command, summary, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    id, project_id, task_id, artifact_type, tool, tool_version, target, executed_command, file_path, summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    f"ev-{uuid.uuid4().hex[:12]}",
+                    ev_id,
                     project_id,
                     task_id,
                     artifact_type,
@@ -799,6 +813,7 @@ class ScanOrchestrator:
                     tool_version,
                     target,
                     executed_command,
+                    file_path,
                     summary[:2000],
                     utcnow_iso(),
                 ),
@@ -1132,6 +1147,7 @@ class ScanOrchestrator:
                                 project_id=project_id, task_id=ctx.task_id, artifact_type="nuclei_jsonl",
                                 tool="nuclei", tool_version=str(rem_n.get("tool_version", "")), target=url,
                                 executed_command=str(rem_n.get("command_str", "")), summary=f"Findings={len(n_findings)}, exit={rem_n.get('exit_code', 0)}",
+                                raw_output=str(rem_n.get("raw_output", "")),
                             )
                             for nf in n_findings:
                                 n_refs = list(nf.reference or [])
@@ -1207,6 +1223,11 @@ class ScanOrchestrator:
                         or (dir_summary.get("execution").command_str if getattr(dir_summary.get("execution"), "command_str", None) else f"{used} -u {url}")
                     ),
                     summary=f"Discovered {len(eps)} path(s), {len(pp_secrets)} secret(s): " + ", ".join(f"{e.path} ({e.status_code})" for e in eps[:18]),
+                    raw_output=(
+                        "=== PATHPLUNDERER / DIRECTORY DISCOVERY ===\n"
+                        + "\n".join(f"[{e.status_code}] {e.url} ({e.content_length} bytes) source={e.source_tool}" for e in eps)
+                        + ("\n\n=== SECRETS ===\n" + "\n".join(redact_secrets(json.dumps(s)) for s in pp_secrets) if pp_secrets else "")
+                    ),
                 )
             for sec_item in pp_secrets[:30]:
                 sec_kind = str(sec_item.get("type") or sec_item.get("name") or sec_item.get("kind") or "Potential Secret")
@@ -1349,6 +1370,7 @@ class ScanOrchestrator:
                             tool="katana", tool_version=str(meta_k.get("tool_version", "")), target=url,
                             executed_command=str(meta_k.get("command_str", "")),
                             summary=f"Endpoints={len(rem_k.get('endpoints') or [])}, JS={len(rem_k.get('js_files') or [])}",
+                            raw_output="=== ENDPOINTS ===\n" + "\n".join(str(x) for x in (rem_k.get("endpoints") or [])) + "\n\n=== JS FILES ===\n" + "\n".join(str(x) for x in (rem_k.get("js_files") or [])),
                         )
                 else:
                     crawl_res = await katana.crawl(
@@ -1434,6 +1456,7 @@ class ScanOrchestrator:
                         tool="wayback_cdx", target=arch_host,
                         executed_command=f"urlscan.io + wayback_cdx ({arch_host})",
                         summary=f"urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, checked={len(liveness_map)}, working_2xx_3xx={live_cnt}",
+                        raw_output="\n".join(f"[{liveness_map.get(u) if liveness_map.get(u) is not None else '-'}] {u}" for u in combined_archive[:400]),
                     )
                     ctx.log(
                         f"Passive archive intel ({arch_host}): urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, "
@@ -1540,6 +1563,7 @@ class ScanOrchestrator:
                             tool="wapiti", tool_version=str(rem_wp.get("tool_version", "")), target=url,
                             executed_command=str(rem_wp.get("command_str", "")),
                             summary=f"Findings={len(rem_wp.get('findings') or [])}, exit={wp_rc}",
+                            raw_output=str(rem_wp.get("raw_output", "")),
                         )
                         for wf in (rem_wp.get("findings") or []):
                             self.findings.upsert_finding(
@@ -1590,6 +1614,7 @@ class ScanOrchestrator:
                             project_id=project_id, task_id=ctx.task_id, artifact_type="whatweb_json",
                             tool="whatweb", target=url, executed_command=f"whatweb -a 1 {url}",
                             summary=f"Technologies ({len(rem_ww_tech)}): {', '.join(rem_ww_tech[:15]) or 'none'}",
+                            raw_output=str(rem_ww.get("raw_output", "")) or "\n".join(rem_ww_tech),
                         )
                         all_tech = sorted(set(all_tech + rem_ww_tech))
                         if rem_ww_tech:
@@ -1643,6 +1668,7 @@ class ScanOrchestrator:
                             tool="nikto", tool_version=str(rem_nk.get("tool_version", "")), target=url,
                             executed_command=str(rem_nk.get("command_str", "")),
                             summary=f"Findings={len(rem_nk.get('findings') or [])}, exit={nk_rc}",
+                            raw_output=str(rem_nk.get("raw_output", "")),
                         )
                         for nkf in (rem_nk.get("findings") or []):
                             self.findings.upsert_finding(
@@ -1716,6 +1742,11 @@ class ScanOrchestrator:
                     target=url,
                     executed_command=f"flawhawk_js_analyzer {url}",
                     summary=f"JS assets={js_files_cnt}, endpoints={js_eps_cnt}, secrets/findings={js_fnd_cnt}",
+                    raw_output=json.dumps({
+                        "scripts": list(js_summary.get("scripts") or js_summary.get("js_files") or seed_extra_js)[:50],
+                        "endpoints": list(js_summary.get("endpoints") or [])[:100],
+                        "findings": [{"title": x.get("title"), "severity": x.get("severity"), "endpoint": x.get("affected_endpoint")} for x in (js_summary.get("findings") or [])[:50]],
+                    }, indent=2),
                 )
                 ctx.log(f"JS/TS & secret analysis: assets={js_files_cnt}, endpoints={js_eps_cnt}, findings={js_fnd_cnt}.")
                 for jf in js_summary.get("findings") or []:
@@ -2658,6 +2689,7 @@ class ScanOrchestrator:
                                     target=h,
                                     executed_command=tcp_res.command_str,
                                     summary=f"All-port (-p-) TCP discovery found {len(discovered_open_ports)} open port(s): {discovered_open_ports[:30]} (exit={tcp_res.exit_code})",
+                                    raw_output=tcp_res.stdout or "",
                                 )
 
                             nse_ports = sorted(set(discovered_open_ports) | {p})
@@ -2681,6 +2713,7 @@ class ScanOrchestrator:
                                     target=h,
                                     executed_command=svc_res.command_str,
                                     summary=f"Ports {nse_ports[:20]} safe vuln NSE exit={svc_res.exit_code}",
+                                    raw_output=svc_res.stdout or "",
                                 )
                                 for nh in svc_hosts:
                                     await self._evaluate_nmap_ports_cve_intel(req.project_id, run_id, h, nh.ports, category="web")

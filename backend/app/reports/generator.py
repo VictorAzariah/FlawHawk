@@ -26,12 +26,15 @@ from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from app.config import APP_NAME, APP_SUBTITLE, APP_TAGLINE, APP_VERSION, REPORTS_DIR, SCREENSHOTS_DIR, ensure_data_directories
+from urllib.parse import urlparse
+
+from app.config import APP_NAME, APP_SUBTITLE, APP_TAGLINE, APP_VERSION, DATA_DIR, REPORTS_DIR, SCREENSHOTS_DIR, ensure_data_directories
 from app.core.database import Database, row_to_dict, rows_to_dicts, utcnow_iso
 from app.core.scope_engine import ScopeEngine
 from app.core.security import SecretVault, redact_secrets
 from app.core.severity_engine import SEVERITY_ORDER
 from app.reports._logo_data import FLAWHAWK_LOGO_B64
+from app.services.findings_service import compute_finding_fingerprint
 
 _NOISY_URL_RE = re.compile(r"(.{6,20}?)\1{3,}|union\s+all\s+select|createelement\(|onfocus=|eval\(atob", re.IGNORECASE)
 _SENSITIVE_PATH_HINTS = (
@@ -83,6 +86,42 @@ def _status_pill_html(code: Optional[int]) -> str:
     else:
         cls = "pill-rose"
     return f'<span class="pill {cls}">{int(code)}</span>'
+
+
+def _norm_dedup_url(url: str) -> str:
+    try:
+        p = urlparse((url or "").strip())
+        host = (p.hostname or "").lower()
+        port = p.port
+        if (p.scheme.lower() == "http" and port == 80) or (p.scheme.lower() == "https" and port == 443):
+            port = None
+        netloc = f"{host}:{port}" if port else host
+        path = (p.path or "").lower().rstrip("/")
+        q = f"?{p.query}" if p.query else ""
+        return f"{p.scheme.lower()}://{netloc}{path}{q}"
+    except Exception:
+        return (url or "").lower().strip().rstrip("/")
+
+
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _clean_text_output(text: str) -> str:
+    return _XML_CTRL_RE.sub("", _ANSI_RE.sub("", text or ""))
+
+
+def _read_safe_artifact_raw(raw_path: str, max_chars: int = 40000) -> str:
+    if not raw_path:
+        return ""
+    try:
+        ev_root = (DATA_DIR / "evidence").resolve()
+        cand = Path(raw_path).resolve()
+        if ev_root in cand.parents and cand.is_file():
+            return _clean_text_output(cand.read_text(encoding="utf-8", errors="replace"))[:max_chars]
+    except Exception:
+        pass
+    return ""
 
 
 def _build_severity_donut_svg(sev: Dict[str, int]) -> str:
@@ -255,6 +294,20 @@ class ReportGenerator:
             tool_states = rows_to_dicts(conn.execute("SELECT * FROM tool_states").fetchall())
 
         findings = [f for f in findings if self._matches_module(f, module)]
+        # Deduplicate findings across reruns by normalized fingerprint (keep highest severity / latest)
+        dedup_f_map: Dict[str, Dict[str, Any]] = {}
+        for f in findings:
+            nfp = compute_finding_fingerprint(
+                asset=str(f.get("asset") or ""),
+                title=str(f.get("title") or ""),
+                port=f.get("port"),
+                affected_endpoint=str(f.get("affected_endpoint") or ""),
+                cve=str(f.get("cve") or ""),
+            )
+            cur = dedup_f_map.get(nfp)
+            if cur is None or SEVERITY_ORDER.get(str(f.get("severity") or ""), 0) > SEVERITY_ORDER.get(str(cur.get("severity") or ""), 0):
+                dedup_f_map[nfp] = f
+        findings = list(dedup_f_map.values())
         scope = self.scope_engine.get_scope(project_id)
         settings = self.db.get_setting("global_settings", {}) or {}
         org_name = self._scrub(settings.get("report_organization", "FlawHawk Security Assessment"))
@@ -333,16 +386,28 @@ class ReportGenerator:
                 "noisy": not _is_clean_report_url(u_clean),
             })
 
-        dir_discovery_results = [
+        # Deduplicate PathPlunderer & directory discovery results by normalized URL (prefer 200, 3xx, sensitive)
+        raw_dir_results = [
             e for e in all_endpoints
             if any(p in e["source"].lower() for p in ("pathplunderer", "gobuster", "feroxbuster"))
         ]
-        dir_discovery_results.sort(
+        dir_dedup: Dict[str, Dict[str, Any]] = {}
+        for e in raw_dir_results:
+            dk = _norm_dedup_url(e["url"])
+            cur = dir_dedup.get(dk)
+            def _rank(x: Dict[str, Any]) -> tuple:
+                sc = x.get("status_code")
+                sr = 0 if sc == 200 else (1 if sc and 300 <= sc < 400 else (2 if sc in (401, 403) else 3))
+                return (sr, 0 if x.get("sensitive") else 1)
+            if cur is None or _rank(e) < _rank(cur):
+                dir_dedup[dk] = e
+        dir_discovery_results = sorted(
+            dir_dedup.values(),
             key=lambda e: (
                 0 if e["status_code"] == 200 else (1 if e["status_code"] and 300 <= e["status_code"] < 400 else 2),
                 0 if e["sensitive"] else 1,
                 e["url"].lower(),
-            )
+            ),
         )
         clean_endpoints = [e for e in all_endpoints if not e["noisy"]]
         clean_endpoints.sort(
@@ -364,9 +429,58 @@ class ReportGenerator:
                 "summary": self._scrub(ev.get("summary", "")),
                 "executed_command": self._scrub(ev.get("executed_command", "")),
                 "created_at": str(ev.get("created_at", "")),
+                "file_path": str(ev.get("file_path", "")),
+                "raw_output": self._scrub(_read_safe_artifact_raw(str(ev.get("file_path", "")))),
             }
             for ev in evidence_rows
         ]
+
+        # Build legacy fallback raw outputs grouped from task_logs for older runs without saved artifact files
+        raw_tool_outputs: List[Dict[str, Any]] = []
+        for ev in clean_evidence:
+            if ev["raw_output"]:
+                raw_tool_outputs.append({
+                    "tool": ev["tool"] or "tool",
+                    "target": ev["target"],
+                    "command": ev["executed_command"],
+                    "created_at": ev["created_at"],
+                    "raw_output": ev["raw_output"],
+                })
+        if not raw_tool_outputs and tasks:
+            try:
+                t_ids = [t["id"] for t in tasks[:3]]
+                by_t_bucket: Dict[str, List[str]] = {}
+                with self.db.connection() as conn:
+                    for tid in t_ids:
+                        lrows = conn.execute(
+                            "SELECT timestamp, level, message FROM task_logs WHERE task_id = ? ORDER BY id ASC LIMIT 600",
+                            (tid,),
+                        ).fetchall()
+                        cur_tool = "general"
+                        for lr in lrows:
+                            msg = str(lr["message"] or "")
+                            low = msg.lower()
+                            if "executing:" in low:
+                                for cand_t in ("nmap", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "subfinder", "dnsx", "sqlmap", "ghauri"):
+                                    if f"/{cand_t}" in low or f" {cand_t} " in low:
+                                        cur_tool = cand_t
+                                        break
+                            elif "pathplunderer" in low:
+                                cur_tool = "pathplunderer"
+                            elif "passive archive intel" in low:
+                                cur_tool = "wayback_cdx"
+                            by_t_bucket.setdefault(cur_tool, []).append(f"[{str(lr['timestamp'])[11:19]}] [{lr['level']}] {self._scrub(msg)}")
+                for tk_name, lines in by_t_bucket.items():
+                    if lines:
+                        raw_tool_outputs.append({
+                            "tool": tk_name,
+                            "target": self._scrub(project["name"]),
+                            "command": f"(recovered from task_logs)",
+                            "created_at": "",
+                            "raw_output": _clean_text_output("\n".join(lines[-250:]))[:35000],
+                        })
+            except Exception:
+                pass
 
         # Build unified All Tools Results Matrix (collapse versioned source aliases like pathplunderer_v4.3 -> pathplunderer)
         def _canon_tool(name: str) -> str:
@@ -498,6 +612,7 @@ class ReportGenerator:
             "endpoint_counts_by_source": ep_counts_by_source,
             "tasks": clean_tasks,
             "evidence_artifacts": clean_evidence,
+            "raw_tool_outputs": raw_tool_outputs,
         }
 
     def generate_html(self, project_id: str, output_path: Optional[Path] = None, run_id: Optional[str] = None, module: Optional[str] = None) -> Path:
@@ -618,6 +733,15 @@ class ReportGenerator:
             f"<tr><td class='mono-sm'>{html.escape(t['id'])}</td><td>{html.escape(t['mode'])}</td><td><span class='tool-chip'>{html.escape(t['tool'])}</span></td><td>{html.escape(t['tool_version'] or '-')}</td><td><span class='pill {'pill-ok' if t['status']=='completed' else 'pill-amber'}'>{html.escape(t['status'])}</span></td><td><code class='cmd-inline'>{html.escape((t['executed_command'] or '-')[:180])}</code></td></tr>"
             for t in data["tasks"]
         )
+        raw_outputs_html = "".join(
+            f"<details class='raw-block'><summary><span class='tool-chip'>{html.escape(ro['tool'])}</span> "
+            f"<strong>{html.escape(ro['target'])}</strong> "
+            f"<span class='muted'>({len(ro['raw_output']):,} chars)</span>"
+            f"{' • ' + html.escape(ro['created_at']) if ro['created_at'] else ''}</summary>"
+            f"{'<div class=\"muted\" style=\"margin:6px 0\"><code>' + html.escape(ro['command']) + '</code></div>' if ro['command'] else ''}"
+            f"<pre>{html.escape(ro['raw_output'])}</pre></details>"
+            for ro in (data.get("raw_tool_outputs") or [])
+        )
         appendices_html = "".join(
             f"<div class='appendix-block'><div class='appendix-hdr'><strong>{html.escape(t['id'])}</strong> &bull; {html.escape(t['target'])} &bull; <span class='muted'>{html.escape(t['started_at'])}</span></div><pre>{html.escape((t['stdout_tail'] or '')[-1500:])}</pre></div>"
             for t in data["tasks"][:15] if t["stdout_tail"]
@@ -730,6 +854,9 @@ class ReportGenerator:
   .screenshot img {{ max-width: 100%; border-radius: 8px; margin: 8px 0; border: 1px solid #334155; }}
   .appendix-block {{ margin-bottom: 12px; }}
   .appendix-hdr {{ font-size: 12px; color: #7dd3fc; margin-bottom: 4px; }}
+  details.raw-block {{ background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 10px 14px; margin-bottom: 10px; }}
+  details.raw-block summary {{ cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: #f8fafc; }}
+  details.raw-block pre {{ max-height: 460px; overflow: auto; margin-top: 8px; }}
   @media (max-width: 820px) {{ .charts-grid {{ grid-template-columns: 1fr; }} }}
   @media print {{
     body {{ background: #fff; color: #0f172a; padding: 0; }}
@@ -769,7 +896,8 @@ class ReportGenerator:
     <a href="#findings">5. Findings ({data['summary']['total_findings']})</a>
     <a href="#assets">6. Assets &amp; Ports ({data['summary']['total_assets']})</a>
     <a href="#evidence">7. Evidence Artifacts ({len(data['evidence_artifacts'])})</a>
-    <a href="#appendix">8. Appendix</a>
+    <a href="#raw-outputs">8. Raw Tool Results ({len(data.get('raw_tool_outputs') or [])})</a>
+    <a href="#appendix">9. Appendix</a>
   </nav>
 
   <section id="exec">
@@ -865,8 +993,14 @@ class ReportGenerator:
     </div>
   </section>
 
+  <section id="raw-outputs">
+    <h2><span class="sec-num">8</span> Raw Tool Results (Full Manual Review)</h2>
+    <p class="muted">Click any tool block below to inspect its raw, secret-redacted output directly so you can manually review for any missed findings, headers, paths, or errors.</p>
+    {raw_outputs_html or '<p class="muted">No raw tool outputs recorded yet.</p>'}
+  </section>
+
   <section id="appendix">
-    <h2><span class="sec-num">8</span> Methodology, Tasks &amp; Raw Output Appendix</h2>
+    <h2><span class="sec-num">9</span> Methodology, Tasks &amp; Raw Output Appendix</h2>
     <p class="muted">Assessments followed FlawHawk deterministic scope validation, non-destructive service posture checks, and rule-based severity evaluation. Automated password brute-forcing and raw exploitation payloads are excluded by policy; secrets are redacted prior to export.</p>
     <div class="table-wrap">
       <table>
@@ -1013,6 +1147,14 @@ class ReportGenerator:
         for ev in data["evidence_artifacts"][:30]:
             doc.add_paragraph(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}", style="List Bullet")
 
+        doc.add_heading("7. Raw Tool Results (Manual Review Excerpts)", level=1)
+        for ro in (data.get("raw_tool_outputs") or [])[:15]:
+            doc.add_heading(f"{ro['tool']} — {ro['target']}", level=2)
+            p_raw = doc.add_paragraph(_clean_text_output(ro["raw_output"] or "")[:6000])
+            for r in p_raw.runs:
+                r.font.name = "Courier New"
+                r.font.size = Pt(7.5)
+
         doc.save(str(out))
         return out
 
@@ -1141,6 +1283,11 @@ class ReportGenerator:
         story.append(t)
         for ev in data["evidence_artifacts"][:25]:
             story.append(Paragraph(html.escape(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}"), mono))
+
+        story.append(Paragraph("6. Raw Tool Results (Manual Review Excerpts)", h1))
+        for ro in (data.get("raw_tool_outputs") or [])[:12]:
+            story.append(Paragraph(html.escape(f"{ro['tool']} — {ro['target']} ({ro['command'][:80]})"), h2))
+            story.append(Paragraph(html.escape(_clean_text_output(ro["raw_output"] or "")[:3000]).replace("\n", "<br/>"), mono))
 
         doc.build(story)
         return out

@@ -534,3 +534,71 @@ def test_pathplunderer_medium_command_and_redirect_force():
     inst.get = AsyncMock(return_value=resp_ok)
     with patch("app.adapters.path_discovery.httpx.AsyncClient", return_value=inst):
         assert asyncio.run(_url_redirects("https://target.com")) is False
+
+
+def test_nmap_open_nikto_15m_findings_dedup_and_raw_report_outputs(api_client, tmp_path: Path):
+    import inspect
+    from app.adapters.additional_tools import run_nikto_safe
+    from app.adapters.nmap_adapter import (
+        build_service_enum_command,
+        build_tcp_full_command,
+        build_tcp_profile_command,
+        build_udp_important_command,
+    )
+    from app.config import DATA_DIR
+
+    # --open present on all Nmap builders
+    for cmd in (
+        build_tcp_profile_command("nmap", ["example.com"], profile="all_ports"),
+        build_tcp_full_command("nmap", ["example.com"], ports_spec="80,443"),
+        build_udp_important_command("nmap", ["example.com"]),
+        build_service_enum_command("nmap", "example.com", [80, 443]),
+    ):
+        assert "--open" in cmd
+
+    # Nikto alone defaults to 900s (15 min) timeout
+    assert inspect.signature(run_nikto_safe).parameters["timeout_sec"].default == 900.0
+
+    # Findings dedup across reruns (trailing slash, default :80, count suffix)
+    client, test_app = api_client
+    pid = _create_project(client, name="DedupRawProj")
+    fs = test_app.state.container.findings_service
+    fs.upsert_finding(
+        project_id=pid, asset="http://example.com", title="X-Frame-Options header missing",
+        description="d1", severity="low", detection_tool="web_assessor", affected_endpoint="http://example.com/",
+    )
+    fs.upsert_finding(
+        project_id=pid, asset="http://example.com:80/", title="X-Frame-Options header missing",
+        description="d2", severity="low", detection_tool="wapiti", affected_endpoint="http://example.com:80",
+    )
+    assert len(fs.list_findings(project_id=pid)) == 1
+
+    # Dir discovery dedup + raw tool outputs rendered in Final Report
+    db = test_app.state.container.db
+    db.upsert_discovered_endpoint(
+        project_id=pid, url="http://example.com/_vti_cnf/", method="GET",
+        source="pathplunderer_v4.3", status_code=301, parameters=[], suspected_categories=[],
+    )
+    db.upsert_discovered_endpoint(
+        project_id=pid, url="http://example.com:80/_vti_cnf", method="GET",
+        source="pathplunderer_probe", status_code=200, parameters=[], suspected_categories=[],
+    )
+    ev_dir = DATA_DIR / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    ev_file = ev_dir / "ev-test-raw_nikto.txt"
+    ev_file.write_text("+ [999979] /aspnet_client: RFC-1918 IP 10.0.0.14\n", encoding="utf-8")
+    try:
+        with db.connection() as conn:
+            conn.execute(
+                "INSERT INTO evidence_artifacts (id, project_id, task_id, artifact_type, tool, tool_version, target, executed_command, file_path, summary, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ev-test-raw", pid, "t1", "nikto_json", "nikto", "2.6.1", "http://example.com", "nikto -h http://example.com", str(ev_file), "raw test", "2026-12-26T00:00:00Z"),
+            )
+        bundle = test_app.state.container.reports.gather_project_bundle(pid)
+        assert len(bundle["dir_discovery_results"]) == 1
+        assert bundle["dir_discovery_results"][0]["status_code"] == 200
+        html_txt = test_app.state.container.reports.generate_html(pid, output_path=tmp_path / "raw.html").read_text(encoding="utf-8")
+        assert "Raw Tool Results (Full Manual Review)" in html_txt
+        assert "RFC-1918 IP 10.0.0.14" in html_txt
+    finally:
+        ev_file.unlink(missing_ok=True)

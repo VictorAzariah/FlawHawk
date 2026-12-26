@@ -111,6 +111,7 @@ def celery_nmap_scan(
         "exit_code": res.exit_code,
         "tool_version": res.tool_version,
         "command_str": res.command_str,
+        "raw_output": ((res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""))[-50000:],
         "hosts": [
             {
                 "ip": h.ip,
@@ -246,6 +247,7 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
                 "tool_version": res.tool_version,
                 "command_str": res.command_str,
                 "stderr": (res.stderr or "")[-300:],
+                "raw_output": ((res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""))[-50000:],
                 "findings": [f.__dict__ for f in nf],
             }
 
@@ -314,6 +316,7 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
                 "tool_version": res.tool_version,
                 "command_str": res.command_str,
                 "stderr": (res.stderr or "")[-300:],
+                "raw_output": ((res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""))[-50000:],
                 "findings": wf,
             }
 
@@ -356,7 +359,7 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
                     bin_p,
                     target,
                     risk_level=str(kw.get("risk_level", "medium")),
-                    timeout_sec=float(raw_to) if raw_to else None,
+                    timeout_sec=float(raw_to) if raw_to else 900.0,
                 )
             )
             return {
@@ -365,6 +368,8 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
                 "exit_code": res.exit_code,
                 "tool_version": res.tool_version,
                 "command_str": res.command_str,
+                "timed_out": bool(res.timed_out),
+                "raw_output": ((res.stdout or "") + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""))[-50000:],
                 "findings": nf,
             }
 
@@ -375,7 +380,7 @@ def celery_web_exec_tool(self, tool_name: str, target: str, kwargs: dict[str, An
             if not b:
                 return {"installed": False, "tech": []}
             res, tech = asyncio.run(run_whatweb_fingerprint(rctx, b, target))  # type: ignore[arg-type]
-            return {"installed": True, "cancelled_by_user": bool(res.cancelled_by_user), "exit_code": res.exit_code, "tech": tech}
+            return {"installed": True, "cancelled_by_user": bool(res.cancelled_by_user), "exit_code": res.exit_code, "raw_output": (res.stdout or "")[-20000:], "tech": tech}
 
         if tool_name == "subfinder":
             from app.adapters.additional_tools import _find, run_subfinder_passive

@@ -117,7 +117,7 @@ TOOL_REGISTRY: List[Dict[str, Any]] = [
         "risk_classification": "low",
         "supported_profiles": ["network_assessment", "full_authorized", "red_team"],
         "usage_examples": [
-            "nmap --top-ports 1000 -sT -Pn -n -T3 --min-rate 140 --max-retries 2 --stats-every 5s -oX - 192.0.2.10",
+            "nmap --top-ports 1000 -sT -Pn -n --open -T3 --min-rate 140 --max-retries 2 --stats-every 5s -oX - 192.0.2.10",
             "nmap -sV -sC --script \"(default or safe or vuln) and not (dos or exploit or brute)\" -p 22,80,443 -Pn -n 192.0.2.10",
         ],
         "official_repo": "https://github.com/nmap/nmap",

@@ -4,12 +4,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from app.core.database import Database, row_to_dict, rows_to_dicts, utcnow_iso
 from app.core.security import redact_secrets
 from app.core.severity_engine import SEVERITY_ORDER, evaluate_deterministic_severity, map_owasp_category
+
+
+def _normalize_target_str(val: str) -> str:
+    s = (val or "").lower().strip()
+    if s.startswith(("http://", "https://")):
+        try:
+            p = urlparse(s)
+            host = (p.hostname or "").lower()
+            port = p.port
+            if (p.scheme == "http" and port == 80) or (p.scheme == "https" and port == 443):
+                port = None
+            netloc = f"{host}:{port}" if port else host
+            path = (p.path or "").rstrip("/")
+            q = f"?{p.query}" if p.query else ""
+            return f"{p.scheme}://{netloc}{path}{q}"
+        except Exception:
+            pass
+    return s.rstrip("/")
 
 
 def compute_finding_fingerprint(
@@ -20,8 +40,11 @@ def compute_finding_fingerprint(
     affected_endpoint: str = "",
     cve: str = "",
 ) -> str:
-    norm_title = " ".join(title.lower().strip().split())
-    key_material = f"{asset.lower().strip()}|{port or ''}|{affected_endpoint.lower().strip()}|{cve.upper().strip() or norm_title}"
+    norm_title = re.sub(r"\(\d+\)", "", title.lower()).strip()
+    norm_title = " ".join(norm_title.split())
+    norm_asset = _normalize_target_str(asset)
+    norm_ep = _normalize_target_str(affected_endpoint)
+    key_material = f"{norm_asset}|{port or ''}|{norm_ep}|{cve.upper().strip() or norm_title}"
     return hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:32]
 
 
@@ -255,12 +278,25 @@ class FindingsService:
             clauses.append("assessment_run_id = ?")
             params.append(run_id)
 
-        sql = f"SELECT * FROM findings WHERE {' AND '.join(clauses)} ORDER BY created_at DESC"
+        sql = f"SELECT * FROM findings WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC, created_at DESC"
         with self.db.connection() as conn:
             rows = rows_to_dicts(conn.execute(sql, params).fetchall())
+        deduped: Dict[str, Dict[str, Any]] = {}
         for r in rows:
             r["references"] = json.loads(r.pop("references_json", "[]"))
-        return rows
+            nfp = compute_finding_fingerprint(
+                asset=str(r.get("asset") or ""),
+                title=str(r.get("title") or ""),
+                port=r.get("port"),
+                affected_endpoint=str(r.get("affected_endpoint") or ""),
+                cve=str(r.get("cve") or ""),
+            )
+            cur = deduped.get(nfp)
+            if cur is None:
+                deduped[nfp] = r
+            elif SEVERITY_ORDER.get(str(r.get("severity") or ""), 0) > SEVERITY_ORDER.get(str(cur.get("severity") or ""), 0):
+                deduped[nfp] = r
+        return list(deduped.values())
 
     def update_finding(
         self,
