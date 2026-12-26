@@ -128,14 +128,24 @@ def parse_nessus_csv(text: str) -> List[Dict[str, Any]]:
         risk = (_pick(row, "risk", "severity") or "informational").lower()
         if risk == "none":
             risk = "informational"
+        plugin_id = _pick(row, "plugin id", "plugin_id", "pluginid", "id")
         name = _pick(row, "name", "plugin name", "title")
         cve = _pick(row, "cve")
+        cvss_raw = _pick(row, "cvss v3.0 base score", "cvss3 base score", "cvss v3 base score", "cvss", "cvss base score")
+        try:
+            cvss_val: Optional[float] = float(cvss_raw) if cvss_raw else None
+        except ValueError:
+            cvss_val = None
         svc = _pick(row, "service", "svc_name")
         desc = _pick(row, "synopsis", "description")
         sol = _pick(row, "solution", "remediation")
+        see_also = _pick(row, "see also", "references")
         output = _pick(row, "plugin output", "output")
+        fqdn = _pick(row, "dns name", "fqdn", "hostname")
 
-        entry = hosts.setdefault(host, {"host": host, "hostname": "", "ports": [], "imported_findings": []})
+        entry = hosts.setdefault(host, {"host": host, "hostname": _normalize_host(fqdn) if fqdn and _normalize_host(fqdn) != host else "", "ports": [], "imported_findings": []})
+        if fqdn and not entry.get("hostname") and _normalize_host(fqdn) != host:
+            entry["hostname"] = _normalize_host(fqdn)
         p_set = seen_ports.setdefault(host, set())
 
         port_num: Optional[int] = int(port_raw) if port_raw.isdigit() and 1 <= int(port_raw) <= 65535 else None
@@ -150,15 +160,21 @@ def parse_nessus_csv(text: str) -> List[Dict[str, Any]]:
             })
 
         if name and (risk in ("critical", "high", "medium", "low") or cve):
+            refs = [u.strip() for u in re.split(r"[\s,;]+", see_also) if u.strip().startswith(("http://", "https://"))]
             entry["imported_findings"].append({
+                "plugin_id": plugin_id,
                 "title": name,
                 "severity": risk if risk in ("critical", "high", "medium", "low") else "informational",
                 "port": port_num,
                 "protocol": proto,
+                "service": svc or "",
                 "cve": cve,
+                "cvss": cvss_val,
+                "references": refs,
                 "description": desc,
                 "recommended_fix": sol,
-                "evidence": output or f"Imported from Nessus CSV ({name}, CVE={cve or 'none'}).",
+                "plugin_output": output,
+                "evidence": output or f"Imported from Nessus CSV ({name}, Plugin ID={plugin_id or 'n/a'}, CVE={cve or 'none'}).",
             })
     return list(hosts.values())
 
@@ -170,23 +186,36 @@ def parse_nessus_xml(text: str) -> List[Dict[str, Any]]:
     root = ET.fromstring(text)
     for rhost in root.findall(".//ReportHost"):
         host = _normalize_host(rhost.attrib.get("name", ""))
+        fqdn = ""
         for tp in rhost.findall("./HostProperties/tag"):
-            if tp.attrib.get("name") == "host-ip" and tp.text:
+            tname = tp.attrib.get("name")
+            if tname == "host-ip" and tp.text:
                 host = _normalize_host(tp.text)
-                break
+            elif tname in ("host-fqdn", "netbios-name") and tp.text and not fqdn:
+                fqdn = _normalize_host(tp.text)
         if not host:
             continue
-        entry = hosts.setdefault(host, {"host": host, "hostname": "", "ports": [], "imported_findings": []})
+        entry = hosts.setdefault(host, {"host": host, "hostname": fqdn if fqdn and fqdn != host else "", "ports": [], "imported_findings": []})
+        if fqdn and not entry.get("hostname") and fqdn != host:
+            entry["hostname"] = fqdn
         p_set = seen_ports.setdefault(host, set())
         for item in rhost.findall("./ReportItem"):
             port_s = item.attrib.get("port", "0")
             proto = (item.attrib.get("protocol", "tcp") or "tcp").lower()
             svc = item.attrib.get("svc_name", "") or ""
+            plugin_id = item.attrib.get("pluginID", "") or ""
             pname = item.attrib.get("pluginName", "") or ""
             sev_num = int(item.attrib.get("severity", "0") or 0)
             sev_map = {4: "critical", 3: "high", 2: "medium", 1: "low", 0: "informational"}
             sev = sev_map.get(sev_num, "informational")
             cves = [c.text.strip() for c in item.findall("cve") if c.text]
+            cvss_raw = (item.findtext("cvss3_base_score") or item.findtext("cvss_base_score") or "").strip()
+            try:
+                cvss_val: Optional[float] = float(cvss_raw) if cvss_raw else None
+            except ValueError:
+                cvss_val = None
+            see_also_txt = (item.findtext("see_also") or "").strip()
+            refs = [u.strip() for u in see_also_txt.splitlines() if u.strip().startswith(("http://", "https://"))]
             port_num = int(port_s) if port_s.isdigit() and 1 <= int(port_s) <= 65535 else None
             if port_num and (port_num, proto) not in p_set:
                 p_set.add((port_num, proto))
@@ -202,14 +231,19 @@ def parse_nessus_xml(text: str) -> List[Dict[str, Any]]:
                 sol = (item.findtext("solution") or "").strip()
                 out = (item.findtext("plugin_output") or "").strip()
                 entry["imported_findings"].append({
+                    "plugin_id": plugin_id,
                     "title": pname,
                     "severity": sev,
                     "port": port_num,
                     "protocol": proto,
+                    "service": svc,
                     "cve": ", ".join(cves),
+                    "cvss": cvss_val,
+                    "references": refs,
                     "description": desc,
                     "recommended_fix": sol,
-                    "evidence": out or f"Imported from .nessus XML ({pname}).",
+                    "plugin_output": out,
+                    "evidence": out or f"Imported from .nessus XML ({pname}, Plugin ID={plugin_id or 'n/a'}). ",
                 })
     return list(hosts.values())
 

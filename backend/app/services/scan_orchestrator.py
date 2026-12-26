@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import tempfile
 import time
 import uuid
@@ -350,6 +351,292 @@ class ScanOrchestrator:
                 (run_id, pid, mode, summary, targets_count, risk_level or "medium", utcnow_iso()),
             )
         return run_id
+
+    async def _run_dns_axfr_checks(
+        self,
+        ctx: TaskContext,
+        project_id: str,
+        run_id: str,
+        domains: List[str],
+        *,
+        target_ips: Optional[List[str]] = None,
+        dns_server_ips: Optional[List[str]] = None,
+        category: str = "network",
+    ) -> int:
+        """Run in-scope DNS zone transfer (AXFR) checks with full raw evidence & findings."""
+        import socket as _sock
+        cand_domains: List[str] = []
+        seen_d: set[str] = set()
+
+        def _add_dom(raw: str) -> None:
+            d = (raw or "").strip().lower().rstrip(".")
+            if not d or "." not in d or d.replace(".", "").isdigit() or ":" in d:
+                return
+            if d not in seen_d:
+                seen_d.add(d)
+                cand_domains.append(d)
+
+        for d in domains or []:
+            _add_dom(d)
+        try:
+            scope = self.scope_engine.get_scope(project_id)
+            for sd in scope.authorized_domains or []:
+                _add_dom(sd)
+        except Exception:
+            pass
+        for ip_s in (target_ips or [])[:15]:
+            if ip_s and any(ch.isalpha() for ch in ip_s):
+                _add_dom(ip_s)
+                continue
+            try:
+                host_ptr = await asyncio.to_thread(lambda ip_v=ip_s: _sock.gethostbyaddr(ip_v)[0])
+                parts = host_ptr.lower().rstrip(".").split(".")
+                if len(parts) >= 2:
+                    _add_dom(".".join(parts[-2:]))
+            except Exception:
+                continue
+
+        if not cand_domains:
+            return 0
+        ctx.update(phase="dns_zone_transfer_axfr", tool="dns_axfr")
+        created = 0
+        for dom in cand_domains[:12]:
+            await ctx.checkpoint()
+            if not self.scope_engine.check_target(project_id, dom, "dns_tls_audit").allowed:
+                continue
+            explicit_ns = [ip_s for ip_s in (dns_server_ips or []) if self.scope_engine.check_target(project_id, ip_s, "dns_tls_audit").allowed]
+            dns_res = await asyncio.to_thread(check_dns_zone_transfer, dom, 4.0, explicit_nameservers=explicit_ns or None)
+            self._record_evidence(
+                project_id=project_id,
+                task_id=ctx.task_id,
+                artifact_type="dns_axfr",
+                tool="dns_axfr",
+                tool_version="dnspython",
+                target=dom,
+                executed_command=str(dns_res.get("command_str") or f"dig AXFR {dom}"),
+                summary=f"AXFR={'ALLOWED' if dns_res.get('axfr_allowed') else 'denied/none'}, nameservers={len(dns_res.get('nameservers') or [])}, records={len(dns_res.get('records') or [])}",
+                raw_output=str(dns_res.get("raw_output") or ""),
+            )
+            for df in dns_res.get("findings") or []:
+                self.findings.upsert_finding(
+                    project_id=project_id,
+                    asset=dom,
+                    domain=dom,
+                    title=df["title"],
+                    description=df["description"],
+                    severity=df["severity"],
+                    confidence=df["confidence"],
+                    cwe=df.get("cwe", "CWE-200"),
+                    evidence=df["evidence"],
+                    affected_endpoint=df["affected_endpoint"],
+                    detection_tool="flawhawk_dns_audit",
+                    assessment_method=str(dns_res.get("command_str") or "Authoritative Nameserver AXFR Check"),
+                    evidence_source_type="dns_axfr",
+                    recommended_fix=df["recommended_fix"],
+                    finding_category=category,
+                    assessment_run_id=run_id,
+                )
+                created += 1
+        return created
+
+    async def _collect_nessus_evidence(
+        self,
+        ctx: TaskContext,
+        project_id: str,
+        run_id: str,
+        host_ip: str,
+        hostname: str,
+        imp_f: List[Dict[str, Any]],
+        detected_fmt: str,
+        web_urls: List[str],
+        net_findings: List[Dict[str, Any]],
+        cve_nuclei_matches: Dict[str, List[Dict[str, Any]]],
+    ) -> int:
+        """
+        Safely verify imported Nessus vulnerabilities (HTTP headers, TLS cert/proto, network probes,
+        Nuclei CVE matches & Exploit-DB metadata), update each finding, and record a consolidated
+        `nessus_evidence` artifact included in HTML/DOCX/PDF reports.
+        """
+        import socket as _sock
+        import ssl as _ssl
+        import httpx as _httpx
+
+        if not imp_f:
+            return 0
+        ctx.update(phase="nessus_evidence_verification", tool="nessus_evidence")
+
+        web_by_port: Dict[int, str] = {}
+        for wu in web_urls:
+            p = urlparse(wu).port or (443 if wu.startswith("https://") else 80)
+            web_by_port[p] = wu
+        net_by_port: Dict[int, List[Dict[str, Any]]] = {}
+        for nf in net_findings:
+            if nf.get("port"):
+                net_by_port.setdefault(int(nf["port"]), []).append(nf)
+
+        http_cache: Dict[str, Dict[str, Any]] = {}
+        tls_cache: Dict[int, str] = {}
+        blocks: List[str] = [f"=== NESSUS VULNERABILITY VERIFICATION EVIDENCE ({host_ip}) ==="]
+        updated_cnt = 0
+
+        async def _probe_http(url_v: str) -> Dict[str, Any]:
+            if url_v in http_cache:
+                return http_cache[url_v]
+            try:
+                async with _httpx.AsyncClient(verify=False, follow_redirects=False, timeout=8.0) as client:
+                    resp = await client.get(url_v)
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                interesting = {k: hdrs[k] for k in ("server", "x-powered-by", "x-aspnet-version", "strict-transport-security", "content-security-policy", "x-frame-options", "x-content-type-options", "www-authenticate", "location") if k in hdrs}
+                info = {
+                    "ok": True,
+                    "req": f"GET {urlparse(url_v).path or '/'} HTTP/1.1\nHost: {urlparse(url_v).netloc}",
+                    "resp": f"HTTP {resp.status_code}\n" + "\n".join(f"{k}: {v}" for k, v in interesting.items()) + (f"\nBody snippet: {resp.text[:350]}" if resp.text else ""),
+                    "summary": f"HTTP {resp.status_code} (Server={hdrs.get('server', '-')}, X-Powered-By={hdrs.get('x-powered-by', '-')})",
+                }
+            except Exception as exc:
+                info = {"ok": False, "req": f"GET {url_v}", "resp": "", "summary": f"HTTP check error: {exc}"}
+            http_cache[url_v] = info
+            return info
+
+        def _probe_tls(port_v: int) -> str:
+            if port_v in tls_cache:
+                return tls_cache[port_v]
+            try:
+                sctx = _ssl.create_default_context()
+                sctx.check_hostname = False
+                sctx.verify_mode = _ssl.CERT_NONE
+                with _sock.create_connection((host_ip, port_v), timeout=6.0) as raw_s:
+                    with sctx.wrap_socket(raw_s, server_hostname=hostname or host_ip) as ss:
+                        ver = ss.version() or "unknown"
+                        ciph = ss.cipher()
+                        cert = ss.getpeercert(binary_form=False) or {}
+                        out = f"Negotiated TLS={ver}, Cipher={ciph[0] if ciph else '-'} ({ciph[2] if ciph else '-'} bits)"
+                        if cert.get("notAfter"):
+                            out += f", Expires={cert['notAfter']}"
+                        tls_cache[port_v] = out
+                        return out
+            except Exception as exc:
+                tls_cache[port_v] = f"TLS check unavailable on {host_ip}:{port_v}: {exc}"
+                return tls_cache[port_v]
+
+        for nf in imp_f:
+            await ctx.checkpoint()
+            title = str(nf.get("title") or "")
+            t_low = title.lower()
+            pnum = int(nf["port"]) if nf.get("port") else None
+            svc = str(nf.get("service") or nf.get("protocol") or "").lower()
+            pid = str(nf.get("plugin_id") or "").strip()
+            cve_str = str(nf.get("cve") or "").strip()
+            cves = [c.strip().upper() for c in re.findall(r"CVE-\d{4}-\d{4,7}", cve_str, re.IGNORECASE)]
+            orig_out = str(nf.get("plugin_output") or nf.get("evidence") or "").strip()
+            refs = list(nf.get("references") or [])
+
+            live_parts: List[str] = []
+            ver_status = "imported_needs_review"
+            http_req_ex = ""
+            http_resp_ex = ""
+            is_web_f = bool(
+                (pnum and pnum in web_by_port)
+                or any(k in svc or k in t_low for k in ("http", "www", "web", "iis", "apache", "nginx", "cookie", "header", "asp.net", "php"))
+            )
+
+            # 1) CVE matches from live Nuclei + VersionIntel Exploit-DB metadata
+            for cid in cves:
+                if cid in cve_nuclei_matches:
+                    for nm in cve_nuclei_matches[cid]:
+                        live_parts.append(f"[Nuclei VERIFIED] {cid} matched template={nm.get('template_id')} at {nm.get('matched_at')}")
+                    ver_status = "confirmed"
+                try:
+                    c_enr = await self.version_intel.lookup_cve(cid)
+                    refs = sorted(set(refs + list(c_enr.get("sources") or [])))
+                    if c_enr.get("kev"):
+                        live_parts.append(f"[CISA KEV] {cid} is actively exploited (due={c_enr.get('kev_due_date') or '-'})")
+                    for er in (c_enr.get("exploit_refs") or []):
+                        live_parts.append(f"[Exploit-DB] EDB-{er.get('id')} [Vulnerable: {er.get('vulnerable_version') or '-'}] {er.get('title', '')} — {er.get('url', '')}")
+                        if er.get("url"):
+                            refs.append(er["url"])
+                except Exception:
+                    pass
+
+            # 2) Safe HTTP evidence capture
+            if is_web_f and pnum:
+                wu = web_by_port.get(pnum) or (f"{'https' if pnum in (443, 8443) else 'http'}://{host_ip}:{pnum}")
+                h_info = await _probe_http(wu)
+                if h_info.get("ok"):
+                    http_req_ex = h_info["req"]
+                    http_resp_ex = h_info["resp"]
+                    live_parts.append(f"[Live HTTP] {h_info['summary']}\n{h_info['resp']}")
+                    if ver_status != "confirmed":
+                        ver_status = "corroborated_banner"
+
+            # 3) Safe TLS/SSL evidence capture
+            if pnum and any(k in t_low or k in svc for k in ("ssl", "tls", "cipher", "certificate", "x.509", "poodle", "beast", "sweet32", "rc4", "heartbleed", "hsts")):
+                tls_ev = await asyncio.to_thread(_probe_tls, pnum)
+                live_parts.append(f"[Live TLS] {tls_ev}")
+                if ver_status != "confirmed" and tls_ev.startswith("Negotiated TLS="):
+                    ver_status = "corroborated_banner"
+
+            # 4) Corroborated live network_assessor findings on the same port
+            if pnum and pnum in net_by_port:
+                for net_hit in net_by_port[pnum]:
+                    live_parts.append(f"[Live Protocol Check] {net_hit.get('title')}: {str(net_hit.get('evidence') or '')[:300]}")
+                    net_words = set(re.findall(r"[a-z0-9]{4,}", str(net_hit.get("title") or "").lower()))
+                    t_words = set(re.findall(r"[a-z0-9]{4,}", t_low))
+                    if len(net_words & t_words) >= 2:
+                        ver_status = "confirmed"
+                    elif ver_status == "imported_needs_review":
+                        ver_status = "corroborated_banner"
+
+            combined_ev = (
+                f"=== ORIGINAL NESSUS OUTPUT (Plugin {pid or 'n/a'}) ===\n{orig_out or '(none provided)'}"
+                + ("\n\n=== LIVE VERIFICATION EVIDENCE ===\n" + "\n".join(live_parts) if live_parts else "\n\n=== LIVE VERIFICATION EVIDENCE ===\n(No automated non-destructive proof matched; manual review recommended.)")
+            )
+            blocks.append(
+                f"\n--- [{str(nf.get('severity') or 'info').upper()}] {title} | Plugin={pid or 'n/a'} | {host_ip}:{pnum or '-'} | CVE={cve_str or '-'} | Status={ver_status} ---\n"
+                + combined_ev
+            )
+            cat = "web" if is_web_f else "network"
+            self.findings.upsert_finding(
+                project_id=project_id,
+                asset=host_ip,
+                ip_address=host_ip,
+                domain=hostname,
+                port=pnum,
+                service=svc or str(nf.get("protocol") or ""),
+                title=title,
+                description=str(nf.get("description") or title),
+                severity=str(nf.get("severity") or "informational"),
+                confidence="high" if ver_status == "confirmed" else ("medium" if ver_status == "corroborated_banner" else "low"),
+                verification_status=ver_status,
+                cve=cve_str,
+                cvss=nf.get("cvss"),
+                evidence=combined_ev,
+                http_request_excerpt=http_req_ex,
+                http_response_excerpt=http_resp_ex,
+                affected_endpoint=f"{host_ip}:{pnum}" if pnum else host_ip,
+                detection_tool=detected_fmt,
+                assessment_method=f"Imported {detected_fmt} + Non-Destructive Live Verification",
+                evidence_source_type="nessus_verified" if ver_status == "confirmed" else "nessus_imported",
+                reproduction_summary=f"Verify Plugin {pid or 'n/a'} on {host_ip}:{pnum or '-'} (status={ver_status}).",
+                recommended_fix=str(nf.get("recommended_fix") or "Verify and apply vendor remediation."),
+                references=sorted(set(refs)),
+                finding_category=cat,
+                assessment_run_id=run_id,
+            )
+            updated_cnt += 1
+
+        self._record_evidence(
+            project_id=project_id,
+            task_id=ctx.task_id,
+            artifact_type="nessus_evidence",
+            tool="nessus_evidence",
+            tool_version=detected_fmt,
+            target=host_ip,
+            executed_command=f"verify_nessus_findings --source {detected_fmt} --target {host_ip} --findings {updated_cnt}",
+            summary=f"Collected verification evidence for {updated_cnt} Nessus finding(s) on {host_ip}",
+            raw_output="\n".join(blocks),
+        )
+        return updated_cnt
 
     async def _run_specific_cve_audit(
         self,
@@ -2264,6 +2551,11 @@ class ScanOrchestrator:
                         cve_targets = [w.get("url") for w in web_results if w.get("url")] or [target_ip]
                         await self._run_specific_cve_audit(ctx, req.project_id, run_id, cve_targets, req.specific_cve)
 
+                    dns_ips = [target_ip] if 53 in discovered_tcp_ports else None
+                    await self._run_dns_axfr_checks(
+                        ctx, req.project_id, run_id, [], target_ips=[target_ip], dns_server_ips=dns_ips, category="network"
+                    )
+
                     self._finish_run(req.project_id, run_id, "completed")
                     return {
                         "ip": target_ip,
@@ -2462,6 +2754,11 @@ class ScanOrchestrator:
 
                     if req.specific_cve.strip():
                         await self._run_specific_cve_audit(ctx, req.project_id, run_id, web_urls or [target_ip], req.specific_cve)
+
+                    dns_ips = [target_ip] if 53 in ports else None
+                    await self._run_dns_axfr_checks(
+                        ctx, req.project_id, run_id, [], target_ips=[target_ip], dns_server_ips=dns_ips, category="network"
+                    )
 
                     self._finish_run(req.project_id, run_id, "completed")
                     return {"ip": target_ip, "ports_assessed": ports, "web_endpoints": web_urls}
@@ -2895,6 +3192,10 @@ class ScanOrchestrator:
                     total_f += await self._run_specific_cve_audit(
                         ctx, req.project_id, run_id, cve_tgts or req.targets, req.specific_cve
                     )
+                dns_srv = list(req.targets) if 53 in (req.ports or []) else None
+                total_f += await self._run_dns_axfr_checks(
+                    ctx, req.project_id, run_id, [], target_ips=list(req.targets), dns_server_ips=dns_srv, category="network"
+                )
                 ctx.update(findings_discovered=total_f)
                 self._finish_run(req.project_id, run_id, "completed")
                 return {"results": res, "findings_created": total_f}
@@ -3412,6 +3713,17 @@ class ScanOrchestrator:
                             ctx, dom, company_name=company_label, mode="both" if req.approve_active_recon else "subdomains", allow_active=False
                         )
                     dns_sec = await asyncio.to_thread(check_dns_zone_transfer, dom)
+                    self._record_evidence(
+                        project_id=req.project_id,
+                        task_id=ctx.task_id,
+                        artifact_type="dns_axfr",
+                        tool="dns_axfr",
+                        tool_version="dnspython",
+                        target=dom,
+                        executed_command=str(dns_sec.get("command_str") or f"dig AXFR {dom}"),
+                        summary=f"AXFR={'ALLOWED' if dns_sec.get('axfr_allowed') else 'denied/none'}, nameservers={len(dns_sec.get('nameservers') or [])}, records={len(dns_sec.get('records') or [])}",
+                        raw_output=str(dns_sec.get("raw_output") or ""),
+                    )
                     cloud_dns = await self.cloud_assessor.inspect_domain_cloud_dns(dom)
 
                     all_sub_set = sorted(set(disc["discovered_subdomains"]) | set(eg_data.get("subdomains") or []))
@@ -3492,8 +3804,10 @@ class ScanOrchestrator:
                             evidence=df["evidence"],
                             affected_endpoint=df["affected_endpoint"],
                             detection_tool="flawhawk_dns_audit",
-                            assessment_method="Authoritative Nameserver AXFR Check",
+                            assessment_method=str(dns_sec.get("command_str") or "Authoritative Nameserver AXFR Check"),
+                            evidence_source_type="dns_axfr",
                             recommended_fix=df["recommended_fix"],
+                            finding_category="redteam",
                             assessment_run_id=run_id,
                         )
 
@@ -4650,7 +4964,8 @@ class ScanOrchestrator:
                     if nmap_ports:
                         await self._evaluate_nmap_ports_cve_intel(req.project_id, run_id, hip, nmap_ports)
 
-                    if req.run_network_audit and t_ports:
+                    collected_net_findings: List[Dict[str, Any]] = []
+                    if (req.run_network_audit or parsed["detected_format"].startswith("nessus")) and t_ports:
                         await ctx.checkpoint()
                         ctx.update(phase="imported_network_audit", tool="flawhawk_network_assessor")
                         net_res = await self.network_assessor.audit_targets(
@@ -4658,6 +4973,7 @@ class ScanOrchestrator:
                         )
                         for hr in net_res:
                             for f in hr["findings"]:
+                                collected_net_findings.append(f)
                                 self.findings.upsert_finding(
                                     project_id=req.project_id,
                                     asset=hip,
@@ -4733,6 +5049,69 @@ class ScanOrchestrator:
 
                     if req.specific_cve.strip():
                         await self._run_specific_cve_audit(ctx, req.project_id, run_id, web_urls or [hip], req.specific_cve)
+
+                    # Automatic live verification & evidence collection for Nessus-reported vulnerabilities
+                    if parsed["detected_format"].startswith("nessus") and imp_f:
+                        nessus_cves = sorted({
+                            cm.upper()
+                            for nf in imp_f
+                            for cm in re.findall(r"CVE-\d{4}-\d{4,7}", str(nf.get("cve") or ""), re.IGNORECASE)
+                        })
+                        cve_nuclei_matches: Dict[str, List[Dict[str, Any]]] = {}
+                        if nessus_cves:
+                            nuclei_chk = NucleiAdapter(self._get_custom_tool_paths().get("nuclei"))
+                            cve_tgts = web_urls or [hip]
+                            if nuclei_chk.is_available():
+                                for tgt_c in cve_tgts[:4]:
+                                    try:
+                                        nr_res, nr_fnds = await nuclei_chk.scan_specific_cve(ctx, tgt_c, ",".join(nessus_cves[:25]))
+                                        self._record_evidence(
+                                            project_id=req.project_id, task_id=ctx.task_id, artifact_type="nuclei_nessus_cve_jsonl",
+                                            tool="nuclei", tool_version=nr_res.tool_version, target=tgt_c,
+                                            executed_command=nr_res.command_str,
+                                            summary=f"Nessus CVEs={len(nessus_cves)}, matches={len(nr_fnds)}, exit={nr_res.exit_code}",
+                                            raw_output=(nr_res.stdout or "") + (f"\n--- STDERR ---\n{nr_res.stderr}" if nr_res.stderr else ""),
+                                        )
+                                        for nf_item in nr_fnds:
+                                            cid_k = (nf_item.cve or "").upper()
+                                            if cid_k:
+                                                cve_nuclei_matches.setdefault(cid_k, []).append({"template_id": nf_item.template_id, "matched_at": nf_item.matched_at})
+                                    except Exception:
+                                        pass
+                            elif REDIS_URL:
+                                try:
+                                    from app.core.celery_app import celery_web_exec_tool
+                                    for tgt_c in cve_tgts[:4]:
+                                        rem_nc = await self._dispatch_remote_celery(
+                                            ctx, celery_web_exec_tool,
+                                            args=("nuclei_cve", tgt_c),
+                                            kwargs={"kwargs": {"cve_ids": ",".join(nessus_cves[:25])}},
+                                            queue="web", tool_label="nuclei_cve", project_id=req.project_id, run_id=run_id,
+                                        )
+                                        if rem_nc.get("installed") and not rem_nc.get("cancelled_by_user"):
+                                            self._record_evidence(
+                                                project_id=req.project_id, task_id=ctx.task_id, artifact_type="nuclei_nessus_cve_jsonl",
+                                                tool="nuclei", tool_version=str(rem_nc.get("tool_version", "")), target=tgt_c,
+                                                executed_command=str(rem_nc.get("command_str", "")),
+                                                summary=f"Nessus CVEs={len(nessus_cves)}, matches={len(rem_nc.get('findings') or [])}",
+                                                raw_output=str(rem_nc.get("raw_output", "")),
+                                            )
+                                            for nf_item in (rem_nc.get("findings") or []):
+                                                cid_k = str(nf_item.get("cve") or "").upper()
+                                                if cid_k:
+                                                    cve_nuclei_matches.setdefault(cid_k, []).append({"template_id": nf_item.get("template_id"), "matched_at": nf_item.get("matched_at")})
+                                except Exception:
+                                    pass
+                        await self._collect_nessus_evidence(
+                            ctx, req.project_id, run_id, hip, str(host_rec.get("hostname") or ""),
+                            imp_f, parsed["detected_format"], web_urls, collected_net_findings, cve_nuclei_matches,
+                        )
+
+                    imp_doms = [str(host_rec["hostname"])] if host_rec.get("hostname") else []
+                    dns_ips = [hip] if 53 in t_ports else None
+                    await self._run_dns_axfr_checks(
+                        ctx, req.project_id, run_id, imp_doms, target_ips=[hip], dns_server_ips=dns_ips, category="network"
+                    )
 
                     self._finish_run(req.project_id, run_id, "completed")
                     return {"host": hip, "ports": t_ports, "web_endpoints": web_urls, "imported_findings": len(imp_f)}

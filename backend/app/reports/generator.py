@@ -118,11 +118,11 @@ _MODULE_META: Dict[str, Dict[str, Any]] = {
 }
 
 _MODULE_TOOL_SETS: Dict[str, set] = {
-    "web": {"pathplunderer", "gobuster", "feroxbuster", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "sqlmap", "ghauri", "wpscan", "zap", "httpx", "wayback_cdx", "flawhawk_js_analyzer", "js_analyzer", "web_assessor", "html_form", "builtin_crawler", "nmap", "sslscan", "testssl", "exploitdb", "searchsploit", "flawhawk_version_intel"},
-    "api": {"offat", "kiterunner", "arjun", "schemathesis", "pynt", "api_assessor", "katana", "nuclei", "httpx", "wapiti", "wayback_cdx", "flawhawk_js_analyzer", "param_classifier", "js_analyzer", "exploitdb", "searchsploit", "flawhawk_version_intel"},
-    "network": {"nmap", "sslscan", "testssl", "ssh-audit", "ssh_audit", "smbclient", "rpcclient", "ldapsearch", "snmpwalk", "showmount", "rpcinfo", "netexec", "nxc", "enum4linux", "enum4linux-ng", "network_assessor", "flawhawk_network_assessor", "version_intel", "flawhawk_version_intel", "searchsploit", "exploitdb", "surface-ip-inventory", "nuclei"},
+    "web": {"pathplunderer", "gobuster", "feroxbuster", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "sqlmap", "ghauri", "wpscan", "zap", "httpx", "wayback_cdx", "flawhawk_js_analyzer", "js_analyzer", "web_assessor", "html_form", "builtin_crawler", "nmap", "sslscan", "testssl", "exploitdb", "searchsploit", "flawhawk_version_intel", "nessus", "nessus_csv", "nessus_xml", "nessus_evidence", "dns_axfr", "flawhawk_dns_audit"},
+    "api": {"offat", "kiterunner", "arjun", "schemathesis", "pynt", "api_assessor", "katana", "nuclei", "httpx", "wapiti", "wayback_cdx", "flawhawk_js_analyzer", "param_classifier", "js_analyzer", "exploitdb", "searchsploit", "flawhawk_version_intel", "nessus_evidence"},
+    "network": {"nmap", "sslscan", "testssl", "ssh-audit", "ssh_audit", "smbclient", "rpcclient", "ldapsearch", "snmpwalk", "showmount", "rpcinfo", "netexec", "nxc", "enum4linux", "enum4linux-ng", "network_assessor", "flawhawk_network_assessor", "version_intel", "flawhawk_version_intel", "searchsploit", "exploitdb", "surface-ip-inventory", "nuclei", "dns_axfr", "flawhawk_dns_audit", "nessus", "nessus_csv", "nessus_xml", "nessus_evidence"},
     "cloud": {"trivy", "prowler", "cloud_enum", "cloudenum", "lazys3", "gcloud", "cloud_assessor", "exploitdb", "searchsploit", "flawhawk_version_intel"},
-    "redteam": {"endpointgalaxy", "endpoint_galaxy", "subfinder", "dnsx", "amass", "surface-ip-inventory", "bloodhound", "bloodhound_python", "netexec", "nxc", "enum4linux", "enum4linux-ng", "smbclient", "rpcclient", "ldapsearch", "nmap", "nuclei", "wapiti", "katana", "whatweb", "nikto", "httpx", "pathplunderer", "dns_audit", "searchsploit", "exploitdb", "flawhawk_version_intel"},
+    "redteam": {"endpointgalaxy", "endpoint_galaxy", "subfinder", "dnsx", "amass", "surface-ip-inventory", "bloodhound", "bloodhound_python", "netexec", "nxc", "enum4linux", "enum4linux-ng", "smbclient", "rpcclient", "ldapsearch", "nmap", "nuclei", "wapiti", "katana", "whatweb", "nikto", "httpx", "pathplunderer", "dns_audit", "dns_axfr", "flawhawk_dns_audit", "searchsploit", "exploitdb", "flawhawk_version_intel", "nessus", "nessus_csv", "nessus_xml", "nessus_evidence"},
 }
 
 _EDB_URL_RE = re.compile(r"https?://(?:www\.)?exploit-db\.com/exploits/(\d+)", re.IGNORECASE)
@@ -564,15 +564,15 @@ class ReportGenerator:
         svc = str(f.get("service") or "").lower()
         tool = str(f.get("detection_tool") or "").lower()
         if mod == "web":
-            return cat in ("web", "web_js", "web_sqli") or (not cat and svc == "http/https")
+            return cat in ("web", "web_js", "web_sqli") or (cat == "imported" and svc in ("http", "https", "http/https", "www")) or (not cat and svc == "http/https")
         if mod == "api":
             return cat == "api" or (not cat and (svc == "api" or "offat" in tool or "api_assessor" in tool or "kiterunner" in tool))
         if mod == "network":
-            return cat == "network" or (not cat and ("network_assessor" in tool or "version_intel" in tool or "nmap" in tool))
+            return cat in ("network", "imported") or (not cat and ("network_assessor" in tool or "version_intel" in tool or "nmap" in tool or "dns_audit" in tool or "nessus" in tool))
         if mod == "cloud":
             return cat == "cloud" or (not cat and ("trivy" in tool or "cloud" in tool))
         if mod == "redteam":
-            return cat in ("redteam", "redteam_ad") or (not cat and ("bloodhound" in tool or "dns_audit" in tool or "endpoint" in tool))
+            return cat in ("redteam", "redteam_ad", "imported") or (not cat and ("bloodhound" in tool or "dns_audit" in tool or "endpoint" in tool))
         return cat == mod
 
     async def capture_authorized_screenshot(
@@ -937,6 +937,11 @@ class ReportGenerator:
             for a in assets
         ]
         exploitdb_pocs = _collect_exploitdb_pocs(clean_findings, clean_evidence, clean_assets_list, mod_key)
+        nessus_evidence_items = [
+            f for f in clean_findings
+            if "nessus" in str(f.get("detection_tool") or "").lower()
+            or str(f.get("evidence_source_type") or "").lower().startswith("nessus_")
+        ]
 
         return {
             "generated_at": utcnow_iso(),
@@ -983,6 +988,7 @@ class ReportGenerator:
             },
             "assets": clean_assets_list,
             "exploitdb_pocs": exploitdb_pocs,
+            "nessus_evidence_items": nessus_evidence_items,
             "findings": clean_findings,
             "findings_by_tool": findings_by_tool,
             "tool_results_matrix": tool_results_matrix,
@@ -1407,6 +1413,17 @@ class ReportGenerator:
     </div>
   </section>
 
+  {"" if not (data.get("nessus_evidence_items") or []) else f'''<section id="nessus-evidence">
+    <h2><span class="sec-num">N</span> Nessus Vulnerability Verification Evidence ({len(data["nessus_evidence_items"])})</h2>
+    <p class="muted">Side-by-side original Nessus plugin output and non-destructive live verification evidence collected by FlawHawk.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Severity</th><th>Vulnerability &amp; Host:Port</th><th>CVE</th><th>Verification Status</th><th>Original Nessus Output &amp; Live Evidence</th></tr></thead>
+        <tbody>{"".join(f"<tr><td><span class='badge badge-{html.escape(nf['severity'])}'>{html.escape(nf['severity'].upper())}</span></td><td><strong>{html.escape(nf['title'])}</strong><br/><span class='mono-sm'>{html.escape(nf['affected_endpoint'] or nf['asset'])}</span></td><td class='mono-sm'>{html.escape(nf['cve'] or '-')}</td><td><span class='pill {'pill-ok' if nf['verification_status']=='confirmed' else ('pill-cyan' if nf['verification_status']=='corroborated_banner' else 'pill-amber')}'>{html.escape(nf['verification_status'])}</span></td><td><pre style='margin:0;max-width:640px'>{_render_html_raw_lines(nf['evidence'] or '', tool='nessus_evidence')}</pre></td></tr>" for nf in data["nessus_evidence_items"])}</tbody>
+      </table>
+    </div>
+  </section>'''}
+
   <section id="assets">
     <h2><span class="sec-num">6</span> Assets, Open Ports &amp; Services</h2>
     <div class="table-wrap">
@@ -1598,6 +1615,23 @@ class ReportGenerator:
             rc[3].text = f"{ep_p['platform']} | {ep_p['date']} | {ep_p['codes']}"
             rc[4].text = ep_p["url"]
 
+        if data.get("nessus_evidence_items"):
+            doc.add_heading(f"Nessus Vulnerability Verification Evidence ({len(data['nessus_evidence_items'])})", level=1)
+            ntbl = doc.add_table(rows=1, cols=4)
+            _docx_set_table_borders(ntbl, "0E7490")
+            for i, h in enumerate(["Severity / Status", "Vulnerability & Target", "CVE", "Original Output & Live Evidence"]):
+                c = ntbl.rows[0].cells[i]
+                _docx_shade_cell(c, "0E7490")
+                r = c.paragraphs[0].add_run(h)
+                r.font.bold = True
+                r.font.color.rgb = RGBColor(255, 255, 255)
+            for nf in data["nessus_evidence_items"]:
+                rc = ntbl.add_row().cells
+                rc[0].text = f"{nf['severity'].upper()}\n({nf['verification_status']})"
+                rc[1].text = f"{nf['title']}\n{nf['affected_endpoint'] or nf['asset']}"
+                rc[2].text = nf["cve"] or "-"
+                rc[3].text = _clean_text_output(nf["evidence"] or "")
+
         doc.add_heading("6. Assets & Evidence Artifacts", level=1)
         atbl = doc.add_table(rows=1, cols=5)
         _docx_set_table_borders(atbl)
@@ -1779,6 +1813,28 @@ class ReportGenerator:
         edb_tbl.setStyle(TableStyle(edb_tbl_style))
         story.append(edb_tbl)
         story.append(Spacer(1, 8))
+
+        if data.get("nessus_evidence_items"):
+            story.append(Paragraph(f"Nessus Vulnerability Verification Evidence ({len(data['nessus_evidence_items'])})", h1))
+            n_rows: List[List[Any]] = [["Sev / Status", "Vulnerability & Target", "CVE", "Original Output & Live Evidence"]]
+            n_cell = ParagraphStyle("NessusCell", parent=body, fontSize=6.3, leading=7.7)
+            for nf in data["nessus_evidence_items"]:
+                n_rows.append([
+                    Paragraph(html.escape(f"{nf['severity'].upper()}\n({nf['verification_status']})"), n_cell),
+                    Paragraph(html.escape(f"{nf['title']}\n{nf['affected_endpoint'] or nf['asset']}"), n_cell),
+                    Paragraph(html.escape(nf["cve"] or "-"), n_cell),
+                    Paragraph(html.escape(_clean_text_output(nf["evidence"] or "")[:2500]).replace("\n", "<br/>"), n_cell),
+                ])
+            n_tbl = Table(n_rows, repeatRows=1, colWidths=[72, 130, 74, 260])
+            n_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0e7490")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#ecfeff")]),
+            ]))
+            story.append(n_tbl)
+            story.append(Spacer(1, 8))
 
         # Section 5: Assets & Evidence
         story.append(Paragraph("5. Assets, Open Ports & Evidence Artifacts", h1))

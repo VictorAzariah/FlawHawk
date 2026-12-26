@@ -66,38 +66,92 @@ from app.services.network_probes import (
 )
 
 
-def check_dns_zone_transfer(domain: str, timeout_sec: float = 4.0) -> Dict[str, Any]:
+def check_dns_zone_transfer(
+    domain: str,
+    timeout_sec: float = 4.0,
+    *,
+    explicit_nameservers: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Read-only authoritative NS discovery & DNS zone transfer (AXFR) check with full evidence output."""
     findings: List[Dict[str, Any]] = []
-    ns_hosts: List[str] = []
+    ns_hosts: List[str] = list(dict.fromkeys(x.strip().rstrip(".") for x in (explicit_nameservers or []) if x and x.strip()))
+    raw_lines: List[str] = [f"=== DNS ZONE TRANSFER (AXFR) CHECK: {domain} ==="]
     try:
         resolver = dns.resolver.Resolver()
         resolver.lifetime = timeout_sec
         ans = resolver.resolve(domain, "NS")
-        ns_hosts = [str(r.target).rstrip(".") for r in ans]
-    except Exception:
-        return {"domain": domain, "nameservers": [], "axfr_allowed": False, "findings": []}
+        for r in ans:
+            ns_val = str(r.target).rstrip(".")
+            if ns_val and ns_val not in ns_hosts:
+                ns_hosts.append(ns_val)
+        raw_lines.append(f"Nameservers: {', '.join(ns_hosts) or 'none'}")
+    except Exception as exc:
+        raw_lines.append(f"NS lookup warning for {domain}: {exc}")
+        if not ns_hosts:
+            return {
+                "domain": domain,
+                "nameservers": [],
+                "ns_results": [],
+                "axfr_allowed": False,
+                "records": [],
+                "findings": [],
+                "command_str": f"dig NS {domain} && dig AXFR {domain}",
+                "raw_output": "\n".join(raw_lines),
+            }
 
     axfr_allowed = False
-    for ns in ns_hosts[:5]:
+    ns_results: List[Dict[str, Any]] = []
+    all_records: List[str] = []
+    cmds: List[str] = []
+    for ns in ns_hosts[:8]:
+        cmds.append(f"dig @{ns} {domain} AXFR")
         try:
             z = dns.zone.from_xfr(dns.query.xfr(ns, domain, timeout=timeout_sec, lifetime=timeout_sec))
-            names = list(z.nodes.keys())
+            names = sorted(z.nodes.keys(), key=lambda n: n.to_text())
             if names:
                 axfr_allowed = True
+                zone_lines: List[str] = []
+                for name in names:
+                    node = z.nodes[name]
+                    for rdataset in node.rdatasets:
+                        for rdata in rdataset:
+                            fq = domain if name.to_text() == "@" else f"{name.to_text()}.{domain}"
+                            rec_line = f"{fq}\t{rdataset.ttl}\tIN\t{dns.rdatatype.to_text(rdataset.rdtype)}\t{rdata.to_text()}"
+                            zone_lines.append(rec_line)
+                all_records.extend(zone_lines[:500])
+                raw_lines.append(f"[VULNERABLE] AXFR ALLOWED on {ns} ({len(names)} node(s), {len(zone_lines)} record(s)):")
+                raw_lines.extend(zone_lines[:500])
+                if len(zone_lines) > 500:
+                    raw_lines.append(f"... ({len(zone_lines) - 500} more record(s) omitted)")
+                ns_results.append({"nameserver": ns, "status": "allowed", "nodes": len(names), "records": len(zone_lines)})
+                sample_ev = "\n".join(zone_lines[:30])
                 findings.append({
-                    "title": f"DNS Zone Transfer (AXFR) Permitted on {ns}",
+                    "title": f"DNS Zone Transfer (AXFR) Permitted on {ns} ({domain})",
                     "severity": "high",
                     "confidence": "high",
                     "cwe": "CWE-200",
                     "affected_endpoint": f"{domain}@{ns}",
-                    "evidence": f"AXFR against nameserver {ns} returned {len(names)} DNS node records.",
-                    "description": "Authoritative nameserver allows unauthenticated DNS zone transfers (AXFR).",
-                    "recommended_fix": "Restrict AXFR zone transfers exclusively to authorized secondary nameserver IPs.",
+                    "evidence": f"AXFR against nameserver {ns} returned {len(names)} DNS node(s) / {len(zone_lines)} record(s).\nSample records:\n{sample_ev}",
+                    "description": f"Authoritative nameserver {ns} allows unauthenticated DNS zone transfers (AXFR) for {domain}, exposing internal and external DNS topology.",
+                    "recommended_fix": "Restrict AXFR zone transfers (`allow-transfer` / ACLs) exclusively to authorized secondary nameserver IPs and require TSIG authentication.",
                 })
-        except Exception:
-            continue
+            else:
+                raw_lines.append(f"[OK] AXFR returned 0 records on {ns}")
+                ns_results.append({"nameserver": ns, "status": "empty", "nodes": 0, "records": 0})
+        except Exception as exc:
+            raw_lines.append(f"[OK/REFUSED] AXFR denied or unreachable on {ns}: {exc}")
+            ns_results.append({"nameserver": ns, "status": "refused_or_error", "error": str(exc)[:160]})
 
-    return {"domain": domain, "nameservers": ns_hosts, "axfr_allowed": axfr_allowed, "findings": findings}
+    return {
+        "domain": domain,
+        "nameservers": ns_hosts,
+        "ns_results": ns_results,
+        "axfr_allowed": axfr_allowed,
+        "records": all_records[:500],
+        "findings": findings,
+        "command_str": " && ".join(cmds) if cmds else f"dig AXFR {domain}",
+        "raw_output": "\n".join(raw_lines),
+    }
 
 
 class NetworkAssessor:
