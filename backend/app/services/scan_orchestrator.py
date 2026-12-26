@@ -1365,6 +1365,8 @@ class ScanOrchestrator:
         self._sync_run_metrics(ctx, project_id, run_id, include_rate=True)
 
         # Stage 4b: Passive Public Archive Discovery (`urlscan.io` + Wayback Machine CDX) & liveness check
+        working_seed_urls: List[str] = []
+        archive_js_urls: List[str] = []
         if run_passive_archive:
             arch_host = (domain or urlparse(url).hostname or "").strip().lower()
             if is_public_domain(arch_host):
@@ -1398,6 +1400,19 @@ class ScanOrchestrator:
                                 source="wayback_cdx", status_code=liveness_map.get(w_item),
                             )
                     live_cnt = sum(1 for code in liveness_map.values() if code is not None and 200 <= code < 400)
+                    for cand_u, code in liveness_map.items():
+                        if code is not None and 200 <= code < 300 and self.scope_engine.check_target(project_id, cand_u, "web_assessment").allowed:
+                            p_low = urlparse(cand_u).path.lower()
+                            if p_low.endswith(".js") and len(archive_js_urls) < 20:
+                                archive_js_urls.append(cand_u)
+                            elif len(cand_u) <= 140 and len(working_seed_urls) < 5:
+                                working_seed_urls.append(cand_u)
+                    self._record_evidence(
+                        project_id=project_id, task_id=ctx.task_id, artifact_type="passive_archive_intel",
+                        tool="wayback_cdx", target=arch_host,
+                        executed_command=f"urlscan.io + wayback_cdx ({arch_host})",
+                        summary=f"urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, checked={len(liveness_map)}, working_2xx_3xx={live_cnt}",
+                    )
                     ctx.log(
                         f"Passive archive intel ({arch_host}): urlscan={len(us_urls)}, wayback_cdx={len(wb_urls)}, "
                         f"checked={len(liveness_map)}, working_2xx_3xx={live_cnt}."
@@ -1620,21 +1635,67 @@ class ScanOrchestrator:
                 except Exception:
                     pass
 
-        # Stage 5b: JavaScript & TypeScript Deep Security Analysis
+        # Stage 5b: JavaScript & TypeScript Deep Security Analysis (also inspects working 2xx seed pages when root returned error/sparse links)
         js_summary: Dict[str, Any] = {}
         if run_js_analysis and prof.enable_js_deep_scan:
             await ctx.checkpoint()
             ctx.update(phase="stage5_js_ts_analysis", tool="flawhawk_js_analyzer")
+            combined_html = web_res.get("html_sample", "") or ""
+            seed_extra_js: List[str] = list(crawl_res.get("js_files") or []) + archive_js_urls
+            if len(crawl_res.get("endpoints") or []) <= 1 and working_seed_urls:
+                import httpx as _hx
+                import re as _re
+                from urllib.parse import urljoin as _urljoin
+                ctx.log(f"Root yielded limited crawl links; sampling {len(working_seed_urls)} working 2xx archive page(s) for HTML forms & JS assets.")
+                _skw: Dict[str, Any] = {"timeout": 6.0, "follow_redirects": False, "verify": False}
+                if eff_proxy:
+                    _skw["proxy"] = eff_proxy
+                try:
+                    async with _hx.AsyncClient(**_skw) as _sc:
+                        for su in working_seed_urls[:5]:
+                            try:
+                                sr = await _sc.get(su)
+                                if sr.status_code == 200 and "text/html" in (sr.headers.get("content-type") or "").lower():
+                                    body_s = (sr.text or "")[:60000]
+                                    combined_html += "\n" + body_s
+                                    for m_js in _re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', body_s, _re.I)[:15]:
+                                        abs_js = _urljoin(su, m_js)
+                                        if self.scope_engine.check_target(project_id, abs_js, "web_assessment").allowed:
+                                            seed_extra_js.append(abs_js)
+                                    for m_href in _re.findall(r'<a[^>]+href=["\']([^"\'#]+)["\']', body_s, _re.I)[:25]:
+                                        abs_h = _urljoin(su, m_href)
+                                        if abs_h.startswith(("http://", "https://")) and self.scope_engine.check_target(project_id, abs_h, "web_assessment").allowed:
+                                            self._record_discovered_endpoint(
+                                                project_id=project_id, run_id=run_id, url=abs_h, method="GET", source="archive_seed_crawl"
+                                            )
+                            except Exception:
+                                continue
+                except Exception:
+                    pass
             try:
                 js_summary = await analyze_target_js_assets(
                     ctx,
                     self.rate_governor,
                     url,
-                    html_body=web_res.get("html_sample", ""),
-                    extra_script_urls=crawl_res.get("js_files") or [],
+                    html_body=combined_html,
+                    extra_script_urls=list(dict.fromkeys(seed_extra_js)),
                     rate_limit_rps=min(self.scope_engine.get_scope(project_id).rate_limit_rps, 3.0),
                     proxy_url=eff_proxy,
                 )
+                js_files_cnt = len(js_summary.get("scripts") or js_summary.get("js_files") or seed_extra_js)
+                js_eps_cnt = len(js_summary.get("endpoints") or [])
+                js_fnd_cnt = len(js_summary.get("findings") or [])
+                self._record_evidence(
+                    project_id=project_id,
+                    task_id=ctx.task_id,
+                    artifact_type="js_ts_analysis",
+                    tool="flawhawk_js_analyzer",
+                    tool_version="2.0",
+                    target=url,
+                    executed_command=f"flawhawk_js_analyzer {url}",
+                    summary=f"JS assets={js_files_cnt}, endpoints={js_eps_cnt}, secrets/findings={js_fnd_cnt}",
+                )
+                ctx.log(f"JS/TS & secret analysis: assets={js_files_cnt}, endpoints={js_eps_cnt}, findings={js_fnd_cnt}.")
                 for jf in js_summary.get("findings") or []:
                     self.findings.upsert_finding(
                         project_id=project_id,
@@ -2534,18 +2595,60 @@ class ScanOrchestrator:
                                 assessment_run_id=run_id,
                             )
 
-                    # Run scoped Nmap safe vuln NSE check (excluding brute/dos/exploit) for Web targets too
+                    # Run scoped Nmap ALL-PORTS TCP discovery (-p-) + safe vuln NSE (excluding brute/dos/exploit) for Web targets
                     nmap = NmapAdapter(self._get_custom_tool_paths().get("nmap"))
                     if (nmap.is_available() or REDIS_URL) and self.scope_engine.check_target(req.project_id, h, "port_scan").allowed:
                         try:
                             extra_nmap = split_safe_custom_args(str((req.custom_tool_args or {}).get("nmap") or ""))
+                            ctx.update(phase="web_nmap_all_ports_tcp", tool="nmap")
+                            tcp_out = await self._run_nmap_phase(
+                                ctx, nmap, "tcp", h, profile="all_ports", risk_level=req.risk_level, timeout_sec=None, custom_nmap_args=extra_nmap or None, project_id=req.project_id, run_id=run_id
+                            )
+                            discovered_open_ports: List[int] = []
+                            if tcp_out is not None:
+                                tcp_res, tcp_hosts = tcp_out
+                                for th in tcp_hosts:
+                                    for pt in th.ports:
+                                        if pt.state == "open":
+                                            discovered_open_ports.append(pt.port)
+                                            self.assets.upsert_asset(
+                                                project_id=req.project_id,
+                                                asset_type="port",
+                                                value=f"{h}:{pt.port}/{pt.protocol}",
+                                                ip_address=th.ip or h,
+                                                domain=h,
+                                                port=pt.port,
+                                                protocol=pt.protocol,
+                                                service_name=pt.service_name,
+                                                service_version=f"{pt.product} {pt.version}".strip(),
+                                                verification_status="verified",
+                                                discovery_source="nmap_all_ports",
+                                                parent_asset_id=dom_id,
+                                            )
+                                discovered_open_ports = sorted(set(discovered_open_ports))
+                                self._sync_run_metrics(ctx, req.project_id, run_id, ports_discovered=len(discovered_open_ports), include_rate=True)
+                                self._record_evidence(
+                                    project_id=req.project_id,
+                                    task_id=ctx.task_id,
+                                    artifact_type="nmap_web_all_ports_xml",
+                                    tool="nmap",
+                                    tool_version=tcp_res.tool_version,
+                                    target=h,
+                                    executed_command=tcp_res.command_str,
+                                    summary=f"All-port (-p-) TCP discovery found {len(discovered_open_ports)} open port(s): {discovered_open_ports[:30]} (exit={tcp_res.exit_code})",
+                                )
+
+                            nse_ports = sorted(set(discovered_open_ports) | {p})
                             ctx.update(phase="web_nmap_safe_vuln_nse", tool="nmap")
                             svc_out = await self._run_nmap_phase(
-                                ctx, nmap, "service", h, ports=[p], risk_level=req.risk_level, timeout_sec=None, custom_nmap_args=extra_nmap or None, project_id=req.project_id, run_id=run_id
+                                ctx, nmap, "service", h, ports=nse_ports, risk_level=req.risk_level, timeout_sec=None, custom_nmap_args=extra_nmap or None, project_id=req.project_id, run_id=run_id
                             )
                             if svc_out is not None:
                                 svc_res, svc_hosts = svc_out
-                                open_p_cnt = sum(len([pt for pt in nh.ports if pt.state == "open"]) for nh in svc_hosts)
+                                open_p_cnt = max(
+                                    len(discovered_open_ports),
+                                    sum(len([pt for pt in nh.ports if pt.state == "open"]) for nh in svc_hosts),
+                                )
                                 self._sync_run_metrics(ctx, req.project_id, run_id, ports_discovered=open_p_cnt, include_rate=True)
                                 self._record_evidence(
                                     project_id=req.project_id,
@@ -2555,12 +2658,12 @@ class ScanOrchestrator:
                                     tool_version=svc_res.tool_version,
                                     target=h,
                                     executed_command=svc_res.command_str,
-                                    summary=f"Web port {p} safe vuln NSE exit={svc_res.exit_code}",
+                                    summary=f"Ports {nse_ports[:20]} safe vuln NSE exit={svc_res.exit_code}",
                                 )
                                 for nh in svc_hosts:
                                     await self._evaluate_nmap_ports_cve_intel(req.project_id, run_id, h, nh.ports, category="web")
                         except Exception as exc:
-                            ctx.log(f"Web Nmap safe vuln NSE skipped on {h}:{p}: {exc}", level="WARN")
+                            ctx.log(f"Web Nmap all-port/vuln NSE skipped on {h}:{p}: {exc}", level="WARN")
 
                     res = await self._run_web_sequence(
                         ctx,
