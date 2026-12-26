@@ -168,7 +168,7 @@ export function App() {
             <ShieldAlert className="w-3 h-3 text-zinc-500" />
           </div>
           <div className="flex items-center justify-between px-1 text-[10px]">
-            <span>v{health.version || '2.2.0'}</span>
+            <span>v{health.version || '2.3.0'}</span>
             <span>{health.os?.install_mode || 'direct'} &bull; {health.os?.db_backend || 'sqlite'}</span>
           </div>
           <div className="px-1 text-[10px] text-cyan-400/80 font-medium tracking-wide">

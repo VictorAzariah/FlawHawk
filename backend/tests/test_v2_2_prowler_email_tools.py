@@ -119,7 +119,7 @@ class _MiniSMTPHandler(socketserver.StreamRequestHandler):
 
 def test_prowler_registry_presets_command_builder_and_parsers(api_client):
     client, _app = api_client
-    assert APP_VERSION == "2.2.0"
+    assert APP_VERSION == "2.3.0"
     assert len(TOOL_REGISTRY) == 46
     assert "prowler" in TOOL_BY_NAME
     assert "surface_ip_inventory" in TOOL_BY_NAME

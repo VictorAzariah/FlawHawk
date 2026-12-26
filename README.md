@@ -12,7 +12,7 @@
 
   <p>
     <a href="DOCKER_SETUP.md"><img src="https://img.shields.io/badge/docker-9%20containers-0EA5E9?style=plastic&logo=docker&logoColor=white&labelColor=111827" alt="Docker Compose 9 Containers" /></a>
-    <a href="TOOL_INVENTORY.md"><img src="https://img.shields.io/badge/tools-45%20integrated-10B981?style=plastic&logo=kalilinux&logoColor=white&labelColor=111827" alt="45 Integrated Tools" /></a>
+    <a href="TOOL_INVENTORY.md"><img src="https://img.shields.io/badge/tools-46%20integrated-10B981?style=plastic&logo=kalilinux&logoColor=white&labelColor=111827" alt="46 Integrated Tools" /></a>
     <a href="TOOL_INVENTORY.md"><img src="https://img.shields.io/badge/wordlists-76%20bundled-8B5CF6?style=plastic&logo=gnubash&logoColor=white&labelColor=111827" alt="76 Bundled Wordlists" /></a>
     <a href="AI_PRIVACY.md"><img src="https://img.shields.io/badge/local%20AI-qwen3.5%3A2b-A855F7?style=plastic&logo=ollama&logoColor=white&labelColor=111827" alt="Local AI qwen3.5:2b" /></a>
   </p>
@@ -23,7 +23,7 @@
 
 <p>
   <img src="docs/branding/flawhawk-logo.png" alt="FlawHawk Emblem" width="88" align="left" hspace="14" />
-  <strong>FlawHawk</strong> (<code>v2.2.0</code>) unifies <strong>45 offensive &amp; cloud security tools</strong>, <strong>76 bundled wordlists</strong>, non-destructive protocol probing across <strong>30+ network services</strong>, intelligent web/API/CSPM scanning (including <strong>Prowler v5</strong>), and evidence-backed VAPT reporting (HTML/DOCX/PDF + optional <strong>SMTP Email</strong> &amp; <code>gcloud</code> sync) inside a single scope-locked, pitch-black security operations workspace. It operates deterministically without external cloud dependencies and includes built-in local AI inference via <strong>Ollama (<code>qwen3.5:2b</code>)</strong>.
+  <strong>FlawHawk</strong> (<code>v2.3.0</code>) unifies <strong>46 offensive &amp; cloud security tools</strong>, <strong>76 bundled wordlists</strong>, non-destructive protocol probing across <strong>30+ network services</strong>, intelligent web/API/CSPM scanning (including <strong>Prowler v5</strong> &amp; <strong>surface-ip-inventory</strong>), and evidence-backed VAPT reporting (HTML/DOCX/PDF with full raw outputs, vulnerable-line highlighting, and Exploit-DB PoC metadata + optional <strong>SMTP Email</strong> &amp; <code>gcloud</code> sync) inside a single scope-locked, pitch-black security operations workspace. It operates deterministically without external cloud dependencies and includes built-in local AI inference via <strong>Ollama (<code>qwen3.5:2b</code>)</strong>.
 </p>
 <br clear="left"/>
 
@@ -36,11 +36,11 @@
 
 - **Brand-First Pitch-Black & High-Contrast Light UI**: Crisp Obsidian & Electric Cyan cybersecurity identity across Web UI, favicon, HTML/DOCX/PDF report covers, and colorful CLI ASCII telemetry — toggleable anytime between Pitch-Black (`#000000`) and Light Mode.
 - **Strict Scope & Safety Governance Engine**: Explicit IP/CIDR/domain allowlists, exclusions, active testing hours, per-host request-rate governors, Global Pause/Resume/Emergency Stop, per-task stop/restart, and full command audit logs.
-- **45 Integrated Security Tools & 76 Bundled Wordlists**:
+- **46 Integrated Security Tools & 76 Bundled Wordlists**:
   - **Bundled Internal Modules & Wordlists**: Built-in **PathPlunderer v4.3** (`74` wordlists including `common.txt`), **EndpointGalaxy v4.12.0**, and **Kiterunner** `routes-small.kite` + `routes-large.kite` (`wordlists/kiterunner/`).
-  - **Network, Protocol & AD Stack**: `Nmap`, `NetExec`, `Enum4linux-ng`, `smbclient`, `rpcclient`, `ldapsearch`, `snmpwalk`, `showmount`, `rpcinfo`, `ssh-audit`, `testssl.sh`, `sslscan`, and `BloodHound` / `bloodhound-python` — plus FlawHawk's **30+ protocol** non-destructive analyzer (including silent Telnet `CWE-319` detection).
+  - **Network, Protocol & AD Stack**: `Nmap`, `NetExec` (`nxc`), `Enum4linux-ng`, `smbclient`, `rpcclient`, `ldapsearch`, `snmpwalk`, `showmount`, `rpcinfo`, `ssh-audit`, `testssl.sh`, `sslscan`, and `BloodHound` / `bloodhound-python` — plus FlawHawk's **30+ protocol** non-destructive analyzer (SMB null/guest/open shares, LDAP anonymous base read, FTP anonymous & bounce, SMTP `EXPN`, anonymous Rsync, and silent Telnet `CWE-319`).
   - **Web, Crawling, JS/TS & SQLi**: `Nuclei`, `httpx`, `Katana`, `OWASP OFFAT`, `Wapiti`, `SQLMap` + `Ghauri` compatibility fallback, `WPScan` (OS-vaulted API key), `Nikto`, `WhatWeb`, `Gobuster`, `Feroxbuster`, `OWASP ZAP`, optional **Burp Suite** proxy/REST bridge (Community & Pro edition-aware), and FlawHawk's **JS/TS Shannon-entropy secret & route analyzer**.
-  - **Dedicated API, Recon & Cloud Stack**: `Prowler v5` (isolated `/opt/prowler-venv` in `worker-cloud` for IaC/AWS/Azure/GCP/Kubernetes CSPM), `Kiterunner` (`v1.0.2`), `Schemathesis`, `Arjun`, `Pynt` (isolated `.venv_pynt` / `/opt/pynt-venv`), `Subfinder`, `dnsx`, `Amass`, `CloudEnum`, `LazyS3` (scoped metadata policy), `Trivy`, and opt-in `gcloud storage` report export/fetch.
+  - **Dedicated API, Recon & Cloud Stack**: `Prowler v5` (isolated `/opt/prowler-venv` in `worker-cloud` for IaC/AWS/Azure/GCP/Kubernetes CSPM), `surface-ip-inventory` (Tool #46, Red Team & backend), `Kiterunner` (`v1.0.2`), `Schemathesis`, `Arjun`, `Pynt` (isolated `.venv_pynt` / `/opt/pynt-venv`), `Subfinder`, `dnsx`, `Amass`, `CloudEnum`, `LazyS3` (scoped metadata policy), `Trivy`, metadata-only `searchsploit` (`files_exploits.csv`), and opt-in `gcloud storage` report export/fetch.
 - **All-Port Web Detection & Automated 6-Stage Web Pipeline**: Probes every discovered open TCP port (beyond `80`/`443`/`8080`/`8443`) to catch HTTP/HTTPS services on non-standard ports, feeding verified web apps automatically into `httpx` -> `Nuclei` -> `PathPlunderer` -> `Katana` -> `Wapiti` -> `SQLi`.
 - **Nmap (`-oN`/`-oX`/`-oG`) & Nessus (`.csv`/`.nessus`) Import Follow-Up**: Upload prior scan artifacts, validate scope before ingesting, automatically probe non-standard web ports, and launch follow-up Nuclei, directory discovery, CVE verification, and service checks.
 - **Targeted Specific CVE Testing (`Nuclei -id CVE-...`) & Ready-Made Presets**: Validate strict `CVE-YYYY-NNNN` targets inside Network Assessment Modes 1/2/3/Import, paired with one-click **Light / Normal / Aggressive / `--wayback` / `cve_lookup`** presets, custom validated flags, and live `? Tool Help` CLI inspection.
@@ -50,13 +50,16 @@
 
 ---
 
-## What's New in v2.2.0
+## What's New in v2.3.0
 
-- **Prowler v5 CSPM & IaC Integration (`worker-cloud`)**: Added `prowler` (Tool #45) in an isolated `/opt/prowler-venv` virtualenv inside `flawhawk-worker-cloud` with OCSF JSON parsing, zero-credential local `iac` scanning, approval-gated live `aws`/`azure`/`gcp`/`kubernetes` audits, presets, `? Prowler` Help docs, and `CloudAssessmentPage.tsx` controls.
-- **Optional SMTP Email Report Delivery**: Send redacted HTML/DOCX/PDF/JSON reports to any email address from **Reports** or opt into automatic post-scan delivery in **Settings** (`enabled=False` by default, SMTP password vaulted in `SecretVault`, STARTTLS/SSL enforced, CRLF injection rejected).
-- **Full 45-Tool Wiring Audit & Distributed Docker Worker Dispatch**: Wired `flawhawk.web.exec_tool` and `flawhawk.network.exec_probe` Celery tasks so Docker UI scans dispatch directly to `worker-web` (`nuclei`, `katana`, `whatweb`, `subfinder`, `dnsx`, `arjun`, `sqlmap`, `testssl.sh`, `wapiti`, `offat`, `gobuster`, `kr`, `pynt`) and `worker-network` (`nmap`, `ssh_audit`, `sslscan`, `smbclient`, `rpcclient`, `ldapsearch`, `snmpwalk`, `showmount`, `rpcinfo`), plus added `netexec`, `enum4linux-ng`, `rpcclient`, `arjun`, `zap`, `subfinder`, `dnsx`, `amass`, and scoped `cloud_enum` adapters.
+- **`surface-ip-inventory` (Tool #46) & Auto-Refreshed Exploit-DB Metadata**: Registered `surface-ip-inventory` inside `flawhawk-backend` and Tools Manager, added metadata-only `searchsploit` CLI (`-m`/`-x` refused), and auto-refreshes `files_exploits.csv` atomically on startup (`DATA_DIR/intel_cache/files_exploits.csv`).
+- **Unified Multi-Module Reports with Full Outputs, Commands & Vulnerable-Line Highlighting**: Redesigned HTML, DOCX, and PDF exports across all 6 modules (`combined`, `web`, `api`, `network`, `cloud`, `redteam`) with SVG charts, deduplicated findings & PathPlunderer rows, complete untruncated raw tool outputs, shared progress/chunk/telemetry noise filtering (`output_filter.py`), prominent **`CMD USED`** banners, color-coded vulnerable-line highlighting, direct HTML/DOCX/PDF export buttons on every module page, and a dedicated **Exploit-DB PoC References & Vulnerable Versions** table listing every matched PoC name, highlighted vulnerable version, and `exploit-db.com/exploits/<id>` URL.
+- **No Premature Timeouts, Per-Process Cancel & Live Telemetry**: Removed 5-minute subprocess cutoffs (`timeout_sec=None` default; Nikto alone capped at 15 minutes / `-maxtime 900s`), added Redis-backed **Cancel Process** controls, and streams live Nuclei (`-stats -sj -si 3`) and Nmap (`--stats-every 5s`) metrics.
+- **Upgraded Web & `MEDIUM` Defaults**: Mode 3 runs 2-step all-port Nmap (`-p- --open --min-rate 140` + `-sV -sC --script ...`), `PathPlunderer` `medium` executes `common.txt --wayback --wayback-filter-status 200,301,403 --param-mine --secrets --probe -k --random-agent` (auto `--force` on 3xx redirects), `urlscan.io` + Wayback Machine CDX archive discovery with liveness checks & working-seed recovery, and Wapiti default `common` profile minus forbidden modules.
+- **Expanded Non-Destructive Network / AD Checks**: Dispatches `netexec` (`nxc 1.6.0` inside `worker-network`) for SMB null session, guest login, open `READ`/`WRITE` shares & SMBv1; extends `ldapsearch` with capped anonymous base-context read; adds safe RFC 5737 `PORT 192.0.2.1` FTP bounce detection, SMTP `EXPN`, and Rsync (`873`) anonymous module listing.
+- **All Core CLI Tools Containerized**: Added `netexec` & `enum4linux-ng` to `worker-network`, `nikto`, `wpscan`, `feroxbuster`, `amass`, and `zap.sh` to `worker-web`, and `surface-ip-inventory` + metadata `searchsploit` to `backend`.
 
-> Prior `v2.1.1` highlights: Official minimal perched-hawk crest, hero banner, Light Mode contrast fix, favicon & HTML report emblems. See [CHANGELOG.md](CHANGELOG.md).
+> Prior `v2.2.0` highlights: Prowler v5 CSPM & IaC (`worker-cloud`), optional SMTP email report delivery, and distributed Celery worker dispatch. See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -74,7 +77,7 @@ FlawHawk provides three core assessment entry modes plus scan-artifact import an
 
 ---
 
-## Platform Modules & Integrated Tools (45 Tools)
+## Platform Modules & Integrated Tools (46 Tools)
 
 Every tool registered in `backend/app/adapters/tool_registry.py` exposes version probing, enable/disable toggles, execution telemetry, and live `? Help` inspection inside **Tool Manager** and **Tool Help & Docs**.
 
@@ -94,8 +97,8 @@ Runs via `worker-network` (`CAP_NET_RAW`/`CAP_NET_ADMIN`), built-in async protoc
 | `snmpwalk` | SNMP MIB verification strictly with user-supplied strings | `worker-network` & WSL (no community guessing) |
 | `showmount` | NFS `mountd` exported filesystem enumeration | `worker-network` & WSL |
 | `rpcinfo` | RPC portmapper registered program/port enumeration | `worker-network` & WSL |
-| `netexec` (`nxc`) | Multi-protocol Windows/SMB/WinRM/RDP/MSSQL posture inspector | Kali WSL (credential spraying disabled) |
-| `enum4linux_ng` | Next-gen SMB/NetBIOS/RPC/LDAP Windows host posture enumerator | Kali WSL |
+| `netexec` (`nxc`) | SMB null session, guest login, open `READ`/`WRITE` shares, signing, SMBv1 & multi-protocol posture | `worker-network` & Kali WSL (credential spraying disabled) |
+| `enum4linux_ng` | Next-gen SMB/NetBIOS/RPC/LDAP Windows host posture enumerator | `worker-network` & Kali WSL |
 | `bloodhound_python` | Optional Active Directory collection (manual approval required) | Kali WSL (never auto-started) |
 | `bloodhound` | Optional AD attack-path platform (imports collections locally) | External (Neo4j never auto-started) |
 
@@ -111,9 +114,9 @@ All discovered open TCP ports are probed for HTTP/HTTPS — not just `80`/`443`/
 | `katana` | In-scope web, JS, sitemap, `robots.txt` & parameter crawler (JSONL) | `worker-web` (`1.9.0`) & native/WSL |
 | `wapiti` | Modular web vulnerability scanner (safe config profile by default) | `worker-web` & native/WSL (intrusive modules approval-gated) |
 | `whatweb` | Aggression-1 CMS & web technology fingerprinting | `worker-web` & WSL |
-| `nikto` | Web server misconfiguration & dangerous file checks (safe tuning) | Kali WSL |
+| `nikto` | Web server misconfiguration & dangerous file checks (safe tuning, 15m auto-timeout) | `worker-web` & Kali WSL |
 | `wpscan` | Passive WordPress plugin/theme/version enumeration (vaulted API key) | Native/WSL (API key masked & vaulted) |
-| `zap` (OWASP ZAP) | Optional passive/baseline web configuration scanning | External / optional |
+| `zap` (OWASP ZAP) | Optional passive/baseline web configuration scanning | `worker-web` / optional external |
 | `sqlmap` | Non-destructive SQL injection verification on login/suspicious params | `worker-web` & native/WSL (`--dump` / `--os-shell` blocked) |
 | `ghauri` | Non-destructive SQLi detection & automatic fallback if `sqlmap` fails | Native/WSL (`--dump` disabled) |
 | `burpsuite` | Optional proxy forwarding, CA verification & Pro REST issue correlation | Host loopback (`127.0.0.1:8080` / `:1337`); Community & Pro aware |
@@ -130,15 +133,16 @@ Dedicated module supporting **OpenAPI/Swagger**, **Postman**, and **WSDL** impor
 | `schemathesis` | Property-based OpenAPI & GraphQL conformance / 5xx check | Native/WSL |
 | `pynt` | Postman/OpenAPI collection security runner | Isolated `.venv_pynt` / `/opt/pynt-venv` (requires Docker socket if run in-container) |
 
-### 4. Red Team Reconnaissance & Attack-Surface Discovery (`4` tools)
+### 4. Red Team Reconnaissance & Attack-Surface Discovery (`5` tools)
 
 Executes a structured **9-stage workflow** (Scope confirmation -> Passive recon -> Approval-gated active recon -> Asset correlation -> Service discovery -> Assessment -> Findings consolidation -> Evidence capture -> Report + historical run diff), classifying newly discovered external infrastructure as **unverified** until approved.
 
 | Tool | Role in FlawHawk | Runtime / Policy |
 | --- | --- | --- |
 | `endpoint_galaxy` | External attack-surface & subdomain discovery, OSINT recon, JS/file secret checks & reporting (`v4.12.0`) | Bundled internal module (MIT) |
+| `surface_ip_inventory` | Multi-source IP & attack-surface aggregation (`surface-ip-inventory`) | `backend` container (`/opt/surface-ip-venv`) |
 | `subfinder` | Passive subdomain discovery via CT logs & public feeds | `worker-web` (`2.17.0`) & native/WSL |
-| `amass` | OWASP ASN/DNS intelligence & attack-surface mapping | Native/WSL |
+| `amass` | OWASP ASN/DNS intelligence & attack-surface mapping | `worker-web` & native/WSL |
 | `dnsx` | Structured DNS resolution, CNAME tracing & wildcard validation | `worker-web` (`1.3.1`) & native/WSL |
 
 ### 5. Brute Force & Discovery (`4` tools)
@@ -148,7 +152,7 @@ Dedicated module separating **automatic, rate-governed directory discovery** fro
 | Tool | Role in FlawHawk | Runtime / Policy |
 | --- | --- | --- |
 | `gobuster` | **Fallback #1** directory discovery when `PathPlunderer` fails or user chooses it | `worker-web` (`3.8.2`) & native/WSL |
-| `feroxbuster` | **Fallback #2** directory discovery when `PathPlunderer` & `Gobuster` fail | Native/WSL |
+| `feroxbuster` | **Fallback #2** directory discovery when `PathPlunderer` & `Gobuster` fail | `worker-web` & native/WSL |
 | `hydra` | Diagnostic/help reference & version check only | Kali WSL (automated brute force disabled by policy) |
 | `medusa` | Diagnostic/help reference & version check only | Kali WSL (automated credential attacks disabled) |
 
@@ -186,11 +190,11 @@ Every assessment module (`Network`, `Web`, `API`, `Red Team`, `Cloud`, and sched
 | Setting | `LOW` (Conservative) | `MEDIUM` (Comprehensive — **Default**) | `HIGH` (Intensive — Approval Gate) |
 | --- | --- | --- | --- |
 | **Operational Impact** | Very low passive-first checks | Standard authorized VAPT depth | Elevated concurrency & expanded checks |
-| **Nmap Timing / Rate** | `-T2`, `10 pps` (top `1000` ports) | `-T3`, `25 pps` (top `1000` ports) | `-T3`, `50 pps` (top `5000` ports) |
-| **Nmap NSE Scripts** | `default and safe and not (dos or exploit or brute)` | `default,safe,vuln and not (dos or exploit or brute)` | `default,discovery,safe,version,vuln and not (dos or exploit or brute)` |
+| **Nmap Timing / Rate** | `-T2`, `--min-rate 140`, `--open` (top `1000` ports) | `-T3`, `--min-rate 140`, `--open` (`-p-` in Web Mode 3) | `-T3`, `--min-rate 140`, `--open` (top `5000` ports) |
+| **Nmap NSE Scripts** | `(default or safe or vuln) and not (dos or exploit or brute)` | `(default or safe or vuln) and not (dos or exploit or brute)` | `(default or discovery or safe or version or vuln) and not (dos or exploit or brute)` |
 | **Nuclei Mode** | `safe_tags` (`misconfig`, `exposure`, `ssl`, `tls`, `tech`) | `default_target_safe_filtered` (equivalent to `nuclei -u <target>`) | `intensive_non_dos` (all default non-DoS templates) |
-| **Nuclei Excluded Tags** | `dos`, `fuzz`, `intrusive`, `exploit`, `bruteforce`, `brute-force`, `sqli`, `rce`, `xss` | `dos`, `exploit`, `bruteforce`, `brute-force`, `fuzz` | `dos`, `exploit`, `bruteforce`, `brute-force` |
-| **Nuclei Rate / Conc.** | `1 req/s`, conc `2` | `3 req/s`, conc `4` | `6 req/s`, conc `6` |
+| **Nuclei Excluded Tags** | `dos`, `fuzz`, `intrusive`, `exploit`, `bruteforce`, `brute-force`, `sqli`, `rce`, `xss` | `dos`, `exploit`, `bruteforce`, `brute-force` | `dos`, `exploit`, `bruteforce`, `brute-force` |
+| **Nuclei Rate / Conc.** | `1 req/s`, conc `2` | No `-rl` cap, conc `6` | `15 req/s`, conc `8` |
 | **Network Depth** | `passive_banner` | `standard_config` | `deep_enum` |
 | **SQLi Non-Destructive** | Disabled | Enabled (when requested/applicable) | Enabled |
 | **Kiterunner Discovery** | Disabled | Enabled | Enabled |
@@ -244,7 +248,7 @@ flawhawk --start --open-browser
 | --- | --- |
 | ![API Assessment](docs/screenshots/api-assessment.png) | ![Reports](docs/screenshots/reports.png) |
 
-| Tool Manager (45 Tools) & Docker Cluster | AI Assistant (`qwen3.5:2b` Local Mode) |
+| Tool Manager (46 Tools) & Docker Cluster | AI Assistant (`qwen3.5:2b` Local Mode) |
 | --- | --- |
 | ![Tool Manager](docs/screenshots/tool-manager.png) | ![AI Assistant](docs/screenshots/ai-assistant.png) |
 

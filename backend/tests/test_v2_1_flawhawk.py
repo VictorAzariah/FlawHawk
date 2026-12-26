@@ -77,13 +77,13 @@ def _create_loopback_project(client: TestClient, name: str = "FlawHawkTestProjec
 def test_rebrand_version_tagline_and_root_ui(api_client):
     client, _app = api_client
     assert APP_NAME == "FlawHawk"
-    assert APP_VERSION == "2.2.0"
+    assert APP_VERSION == "2.3.0"
     assert APP_TAGLINE == "Find the Flaw. Prove the Risk."
 
     h = client.get("/api/health")
     assert h.status_code == 200
     assert h.json()["app"] == "FlawHawk"
-    assert h.json()["version"] == "2.2.0"
+    assert h.json()["version"] == "2.3.0"
 
     root = client.get("/")
     assert root.status_code == 200
