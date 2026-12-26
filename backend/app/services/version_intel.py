@@ -363,8 +363,29 @@ def _query_local_searchsploit_metadata(query: str, max_results: int = 8) -> List
         return []
 
 
-def _parse_exploitdb_csv_matches(csv_text: str, *, product: str = "", version: str = "", cve_ids: Optional[List[str]] = None, max_results: int = 8) -> List[Dict[str, Any]]:
-    """Parse official Exploit-DB `files_exploits.csv` metadata index (ID, title, date, platform, CVE codes only)."""
+_VULN_VER_RE = re.compile(
+    r"(?:(?:<=?|>=?|<|>)\s*\d+(?:\.\d+)+(?:[a-z0-9._-]*)?"
+    r"|\b\d+(?:\.\d+)+\s*(?:-|to|through)\s*\d+(?:\.\d+)+(?:[a-z0-9._-]*)?"
+    r"|\b\d+(?:\.\d+)+(?:[a-z]\d*|rc\d+|p\d+)?\b)",
+    re.IGNORECASE,
+)
+
+
+def extract_vulnerable_version_spec(title: str, fallback_version: str = "") -> str:
+    """Extract vulnerable version or version range metadata from an Exploit-DB title."""
+    txt = str(title or "")
+    # Focus on the product/version portion before the first ' - ' separator when present
+    head = txt.split(" - ", 1)[0] if " - " in txt else txt
+    found = [m.group(0).strip() for m in _VULN_VER_RE.finditer(head)]
+    if found:
+        # Preserve range/comparison strings first, deduplicating while keeping order
+        uniq = list(dict.fromkeys(found))
+        return ", ".join(uniq[:3])
+    return (fallback_version or "").strip()
+
+
+def _parse_exploitdb_csv_matches(csv_text: str, *, product: str = "", version: str = "", cve_ids: Optional[List[str]] = None, max_results: int = 200) -> List[Dict[str, Any]]:
+    """Parse official Exploit-DB `files_exploits.csv` metadata index (ID, title, vulnerable version, date, platform, CVE codes, URL only)."""
     cve_set = {c.upper() for c in (cve_ids or []) if c}
     prod_low = (product or "").lower().strip()
     ver_low = (version or "").lower().strip()
@@ -388,10 +409,13 @@ def _parse_exploitdb_csv_matches(csv_text: str, *, product: str = "", version: s
             matches.append({
                 "source": "exploitdb",
                 "id": edb_id,
-                "title": desc[:180],
+                "title": desc[:260],
+                "vulnerable_version": extract_vulnerable_version_spec(desc, fallback_version=version),
                 "url": f"https://www.exploit-db.com/exploits/{edb_id}",
                 "date": str(row.get("date_published") or ""),
                 "platform": str(row.get("platform") or ""),
+                "exploit_type": str(row.get("type") or ""),
+                "verified": str(row.get("verified") or "") == "1",
                 "codes": codes,
             })
             if len(matches) >= max_results:
@@ -551,12 +575,15 @@ class VersionIntelService:
             csv_text = await self._load_exploitdb_csv(allow_network=allow_network)
             if csv_text:
                 edb_refs.extend(_parse_exploitdb_csv_matches(csv_text, product=product, version=version, cve_ids=cve_ids))
-        # Always check optional local `searchsploit -j` metadata when installed
+        # Also check optional local `searchsploit -j` metadata when installed
         if product and version:
-            edb_refs.extend(_query_local_searchsploit_metadata(f"{product} {version}"))
-        for cid in cve_ids[:5]:
-            edb_refs.extend(_query_local_searchsploit_metadata(cid, max_results=3))
+            edb_refs.extend(_query_local_searchsploit_metadata(f"{product} {version}", max_results=200))
+        for cid in cve_ids[:10]:
+            edb_refs.extend(_query_local_searchsploit_metadata(cid, max_results=50))
         edb_refs = _dedupe_exploit_refs(edb_refs)
+        for er in edb_refs:
+            if not er.get("vulnerable_version"):
+                er["vulnerable_version"] = extract_vulnerable_version_spec(str(er.get("title") or ""), fallback_version=version)
 
         for c in cves:
             cid = str(c.get("cve") or "").upper()
@@ -647,6 +674,16 @@ class VersionIntelService:
         if cached:
             cached_cves = json.loads(cached["cves_json"] or "[]")
             cached_refs = _dedupe_exploit_refs([r for c in cached_cves for r in (c.get("exploit_refs") or [])])
+            if not cached_refs:
+                csv_text = await self._load_exploitdb_csv(allow_network=False)
+                if csv_text:
+                    c_ids = [str(c.get("cve") or "").upper() for c in cached_cves if c.get("cve")]
+                    cached_refs = _dedupe_exploit_refs(
+                        _parse_exploitdb_csv_matches(csv_text, product=norm["product"], version=norm["version"], cve_ids=c_ids)
+                    )
+            for er in cached_refs:
+                if not er.get("vulnerable_version"):
+                    er["vulnerable_version"] = extract_vulnerable_version_spec(str(er.get("title") or ""), fallback_version=norm["version"])
             return {
                 **norm,
                 "confidence": cached["confidence"],

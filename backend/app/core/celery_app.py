@@ -448,7 +448,9 @@ def celery_network_exec_probe(tool_name: str, host: str, port: int = 0, kwargs: 
     """Execute non-destructive network CLI probes inside Docker worker-network."""
     from app.adapters.additional_tools import (
         _find,
+        run_enum4linux_ng_safe,
         run_ldapsearch_rootdse,
+        run_netexec_smb_audit,
         run_rpcclient_null_check,
         run_rpcinfo_probe,
         run_showmount_exports,
@@ -485,13 +487,28 @@ def celery_network_exec_probe(tool_name: str, host: str, port: int = 0, kwargs: 
         out = asyncio.run(run_rpcclient_null_check(None, b, host))
         ex = out.pop("execution", None)
         return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
+    if tool_name == "netexec":
+        b = _find(["nxc", "netexec"])
+        if not b:
+            return {"installed": False, "null_auth_allowed": False, "guest_login_allowed": False, "shares": [], "open_shares": []}
+        out = asyncio.run(run_netexec_smb_audit(None, b, host, int(port or 445)))
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "tool_version": ex.tool_version if ex else "nxc", **out}
+    if tool_name == "enum4linux_ng":
+        b = _find(["enum4linux-ng"])
+        if not b:
+            return {"installed": False, "shares": [], "os_info": {}}
+        out = asyncio.run(run_enum4linux_ng_safe(None, b, host))
+        ex = out.pop("execution", None)
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
     if tool_name == "ldapsearch":
         b = _find(["ldapsearch"])
         if not b:
-            return {"installed": False, "anonymous_rootdse": False, "naming_contexts": []}
+            return {"installed": False, "anonymous_rootdse": False, "base_read_allowed": False, "naming_contexts": []}
         out = asyncio.run(run_ldapsearch_rootdse(None, b, host, int(port or 389), use_tls=bool(kw.get("use_tls"))))
         ex = out.pop("execution", None)
-        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": ((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "", **out}
+        raw_out = out.pop("raw_output", "") or (((ex.stdout or "") + (f"\n--- STDERR ---\n{ex.stderr}" if ex.stderr else "")) if ex else "")
+        return {"installed": True, "command_str": ex.command_str if ex else "", "raw_output": raw_out, **out}
     if tool_name == "showmount":
         b = _find(["showmount"])
         if not b:

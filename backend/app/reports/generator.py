@@ -118,12 +118,160 @@ _MODULE_META: Dict[str, Dict[str, Any]] = {
 }
 
 _MODULE_TOOL_SETS: Dict[str, set] = {
-    "web": {"pathplunderer", "gobuster", "feroxbuster", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "sqlmap", "ghauri", "wpscan", "zap", "httpx", "wayback_cdx", "flawhawk_js_analyzer", "js_analyzer", "web_assessor", "html_form", "builtin_crawler", "nmap", "sslscan", "testssl"},
-    "api": {"offat", "kiterunner", "arjun", "schemathesis", "pynt", "api_assessor", "katana", "nuclei", "httpx", "wapiti", "wayback_cdx", "flawhawk_js_analyzer", "param_classifier", "js_analyzer"},
-    "network": {"nmap", "sslscan", "testssl", "ssh-audit", "ssh_audit", "smbclient", "rpcclient", "ldapsearch", "snmpwalk", "showmount", "rpcinfo", "netexec", "nxc", "enum4linux", "enum4linux-ng", "network_assessor", "version_intel", "searchsploit", "surface-ip-inventory", "nuclei"},
-    "cloud": {"trivy", "prowler", "cloud_enum", "cloudenum", "lazys3", "gcloud", "cloud_assessor"},
-    "redteam": {"endpointgalaxy", "endpoint_galaxy", "subfinder", "dnsx", "amass", "surface-ip-inventory", "bloodhound", "bloodhound_python", "netexec", "nxc", "enum4linux", "enum4linux-ng", "smbclient", "rpcclient", "ldapsearch", "nmap", "nuclei", "wapiti", "katana", "whatweb", "nikto", "httpx", "pathplunderer", "dns_audit", "searchsploit"},
+    "web": {"pathplunderer", "gobuster", "feroxbuster", "nuclei", "katana", "wapiti", "whatweb", "nikto", "arjun", "sqlmap", "ghauri", "wpscan", "zap", "httpx", "wayback_cdx", "flawhawk_js_analyzer", "js_analyzer", "web_assessor", "html_form", "builtin_crawler", "nmap", "sslscan", "testssl", "exploitdb", "searchsploit", "flawhawk_version_intel"},
+    "api": {"offat", "kiterunner", "arjun", "schemathesis", "pynt", "api_assessor", "katana", "nuclei", "httpx", "wapiti", "wayback_cdx", "flawhawk_js_analyzer", "param_classifier", "js_analyzer", "exploitdb", "searchsploit", "flawhawk_version_intel"},
+    "network": {"nmap", "sslscan", "testssl", "ssh-audit", "ssh_audit", "smbclient", "rpcclient", "ldapsearch", "snmpwalk", "showmount", "rpcinfo", "netexec", "nxc", "enum4linux", "enum4linux-ng", "network_assessor", "flawhawk_network_assessor", "version_intel", "flawhawk_version_intel", "searchsploit", "exploitdb", "surface-ip-inventory", "nuclei"},
+    "cloud": {"trivy", "prowler", "cloud_enum", "cloudenum", "lazys3", "gcloud", "cloud_assessor", "exploitdb", "searchsploit", "flawhawk_version_intel"},
+    "redteam": {"endpointgalaxy", "endpoint_galaxy", "subfinder", "dnsx", "amass", "surface-ip-inventory", "bloodhound", "bloodhound_python", "netexec", "nxc", "enum4linux", "enum4linux-ng", "smbclient", "rpcclient", "ldapsearch", "nmap", "nuclei", "wapiti", "katana", "whatweb", "nikto", "httpx", "pathplunderer", "dns_audit", "searchsploit", "exploitdb", "flawhawk_version_intel"},
 }
+
+_EDB_URL_RE = re.compile(r"https?://(?:www\.)?exploit-db\.com/exploits/(\d+)", re.IGNORECASE)
+_EDB_ID_RE = re.compile(r"\bEDB-(\d+)\b", re.IGNORECASE)
+_PROD_VER_BANNER_RE = re.compile(
+    r"\b(apache|nginx|openssh|openssl|vsftpd|proftpd|exim|postfix|sendmail|samba|microsoft[- ]iis|iis|asp\.?net|php|tomcat|wordpress|drupal|joomla|mysql|mariadb|postgresql|redis|mongodb|elasticsearch|jenkins|grafana|struts|spring|log4j|bind|dovecot|squid|haproxy|lighttpd|jetty|caddy|node\.?js|express|django|flask|rails|weblogic|glassfish|zimbra|exchange|sharepoint|confluence|jira|gitlab)\b[^0-9\n]{0,18}?(\d+(?:\.\d+)+[a-z0-9._-]*)",
+    re.IGNORECASE,
+)
+
+
+def _load_local_edb_index() -> List[Dict[str, str]]:
+    """Read metadata-only Exploit-DB `files_exploits.csv` from intel cache (or baked copy). Never fetches exploit code."""
+    import csv
+    for cand in (DATA_DIR / "intel_cache" / "files_exploits.csv", Path("/opt/flawhawk-intel/files_exploits.csv")):
+        if cand.is_file():
+            try:
+                rows: List[Dict[str, str]] = []
+                with cand.open("r", encoding="utf-8", errors="ignore", newline="") as fh:
+                    for r in csv.DictReader(fh):
+                        eid = str(r.get("id") or "").strip()
+                        if eid.isdigit():
+                            rows.append({
+                                "id": eid,
+                                "title": str(r.get("description") or "").strip(),
+                                "date": str(r.get("date_published") or "").strip(),
+                                "platform": str(r.get("platform") or "").strip(),
+                                "codes": str(r.get("codes") or "").strip(),
+                            })
+                if rows:
+                    return rows
+            except Exception:
+                continue
+    return []
+
+
+def _collect_exploitdb_pocs(
+    findings: List[Dict[str, Any]],
+    evidence_items: List[Dict[str, Any]],
+    assets: List[Dict[str, Any]],
+    mod_key: str,
+) -> List[Dict[str, Any]]:
+    """Build deduplicated list of ALL matching Exploit-DB PoC metadata rows (name, vulnerable version, URL) for any module report."""
+    from app.services.version_intel import extract_vulnerable_version_spec
+
+    idx_rows = _load_local_edb_index()
+    by_id: Dict[str, Dict[str, str]] = {r["id"]: r for r in idx_rows}
+
+    cves_needed: Dict[str, str] = {}
+    referenced_ids: Dict[str, str] = {}
+    prod_ver_pairs: Dict[tuple[str, str], str] = {}
+
+    def _add_banner_pairs(text: str, label: str) -> None:
+        for m in _PROD_VER_BANNER_RE.finditer(text or ""):
+            prod = m.group(1).lower().replace("-", " ").replace("microsoft ", "").replace("asp net", "asp.net").strip()
+            if prod == "iis":
+                prod = "iis"
+            ver = m.group(2).strip().rstrip(".,;:")
+            if prod and ver and len(ver) >= 3:
+                prod_ver_pairs.setdefault((prod, ver.lower()), label)
+
+    for f in findings:
+        tgt_label = f"{f.get('asset') or ''} ({f.get('cve') or f.get('title', '')[:45]})".strip()
+        if f.get("cve"):
+            for cm in re.findall(r"CVE-\d{4}-\d{4,7}", str(f["cve"]), re.IGNORECASE):
+                cves_needed.setdefault(cm.upper(), tgt_label)
+        blob = " ".join(str(x or "") for x in (f.get("title"), f.get("description"), f.get("evidence"), " ".join(f.get("references") or [])))
+        for em in _EDB_URL_RE.findall(blob) + _EDB_ID_RE.findall(blob):
+            referenced_ids.setdefault(em, tgt_label)
+        _add_banner_pairs(f"{f.get('title', '')} {f.get('evidence', '')}", f"{f.get('asset') or ''}")
+
+    for ev in evidence_items:
+        ev_label = f"{ev.get('target') or ev.get('tool') or ''}"
+        blob = f"{ev.get('summary', '')}\n{ev.get('raw_output', '')}"
+        for em in _EDB_URL_RE.findall(blob) + _EDB_ID_RE.findall(blob):
+            referenced_ids.setdefault(em, ev_label)
+        if mod_key in ("combined", "web", "api", "network", "redteam"):
+            _add_banner_pairs(blob[:25000], ev_label)
+
+    if mod_key in ("combined", "network", "redteam"):
+        for a in assets:
+            sv = f"{a.get('service_name') or ''} {a.get('service_version') or ''}".strip()
+            if sv:
+                _add_banner_pairs(sv, f"{a.get('value') or ''}:{a.get('port') or ''}")
+
+    out_map: Dict[str, Dict[str, Any]] = {}
+
+    def _add_row(eid: str, title: str, vuln_ver: str, platform: str, date_pub: str, codes: str, matched_on: str) -> None:
+        if not eid.isdigit():
+            return
+        url = f"https://www.exploit-db.com/exploits/{eid}"
+        vv = (vuln_ver or extract_vulnerable_version_spec(title)).strip() or "-"
+        cur = out_map.get(eid)
+        if cur is None:
+            out_map[eid] = {
+                "id": eid,
+                "title": title or f"Exploit-DB Entry {eid}",
+                "vulnerable_version": vv,
+                "platform": platform or "-",
+                "date": date_pub or "-",
+                "codes": codes or "-",
+                "matched_on": matched_on or "-",
+                "url": url,
+            }
+        elif cur["matched_on"] == "-" and matched_on:
+            cur["matched_on"] = matched_on
+
+    for eid, lbl in referenced_ids.items():
+        r = by_id.get(eid)
+        if r:
+            _add_row(eid, r["title"], extract_vulnerable_version_spec(r["title"]), r["platform"], r["date"], r["codes"], lbl)
+        else:
+            _add_row(eid, f"Exploit-DB Reference EDB-{eid}", "", "-", "-", "-", lbl)
+
+    if idx_rows and (cves_needed or prod_ver_pairs):
+        pv_compiled = [
+            (
+                re.compile(rf"\b{re.escape(prod)}\b", re.IGNORECASE) if prod.isalpha() else None,
+                prod,
+                ver,
+                re.compile(rf"(?<![0-9.]){re.escape(ver)}(?![0-9.])"),
+                lbl,
+            )
+            for (prod, ver), lbl in prod_ver_pairs.items()
+        ]
+        for r in idx_rows:
+            eid = r["id"]
+            if eid in out_map:
+                continue
+            desc = r["title"]
+            desc_low = desc.lower()
+            codes_up = r["codes"].upper()
+            matched_lbl = ""
+            matched_ver = ""
+            for cid, lbl in cves_needed.items():
+                if cid in codes_up or cid in desc.upper():
+                    matched_lbl = f"{cid} — {lbl}"
+                    break
+            if not matched_lbl:
+                for pre, prod, ver, vre, lbl in pv_compiled:
+                    p_hit = bool(pre.search(desc)) if pre is not None else (prod in desc_low)
+                    if p_hit and vre.search(desc_low):
+                        matched_lbl = f"{prod} {ver} ({lbl})"
+                        matched_ver = extract_vulnerable_version_spec(desc, fallback_version=ver)
+                        break
+            if matched_lbl:
+                _add_row(eid, desc, matched_ver or extract_vulnerable_version_spec(desc), r["platform"], r["date"], r["codes"], matched_lbl)
+
+    rows_sorted = sorted(out_map.values(), key=lambda x: (x["date"] if x["date"] != "-" else "", int(x["id"])), reverse=True)
+    return rows_sorted
 
 
 def _norm_module_key(module: Optional[str]) -> str:
@@ -773,6 +921,23 @@ class ReportGenerator:
             for t in tasks
         ]
 
+        clean_assets_list = [
+            {
+                "asset_type": a["asset_type"],
+                "value": self._scrub(a["value"]),
+                "ip_address": self._scrub(a["ip_address"]),
+                "domain": self._scrub(a["domain"]),
+                "port": a["port"],
+                "protocol": a["protocol"],
+                "service_name": self._scrub(a["service_name"]),
+                "service_version": self._scrub(a["service_version"]),
+                "url": self._scrub(a["url"]),
+                "verification_status": a["verification_status"],
+            }
+            for a in assets
+        ]
+        exploitdb_pocs = _collect_exploitdb_pocs(clean_findings, clean_evidence, clean_assets_list, mod_key)
+
         return {
             "generated_at": utcnow_iso(),
             "generator": f"{APP_NAME} v{APP_VERSION}",
@@ -809,27 +974,15 @@ class ReportGenerator:
                 "noisy_endpoints_filtered": len(all_endpoints) - len(clean_endpoints),
                 "dir_discovery_count": len(dir_discovery_results),
                 "tools_count": len(tool_results_matrix),
+                "exploitdb_pocs_count": len(exploitdb_pocs),
                 "highlighted_vuln_lines": total_hl_vuln,
                 "highlighted_warn_lines": total_hl_warn,
                 "severity_distribution": sev_counts,
                 "runs_count": len(runs),
                 "assessment_dates": [r["started_at"] for r in runs[:10]],
             },
-            "assets": [
-                {
-                    "asset_type": a["asset_type"],
-                    "value": self._scrub(a["value"]),
-                    "ip_address": self._scrub(a["ip_address"]),
-                    "domain": self._scrub(a["domain"]),
-                    "port": a["port"],
-                    "protocol": a["protocol"],
-                    "service_name": self._scrub(a["service_name"]),
-                    "service_version": self._scrub(a["service_version"]),
-                    "url": self._scrub(a["url"]),
-                    "verification_status": a["verification_status"],
-                }
-                for a in assets
-            ],
+            "assets": clean_assets_list,
+            "exploitdb_pocs": exploitdb_pocs,
             "findings": clean_findings,
             "findings_by_tool": findings_by_tool,
             "tool_results_matrix": tool_results_matrix,
@@ -1142,6 +1295,7 @@ class ReportGenerator:
   .hl-warn {{ display: block; background: rgba(245,158,11,0.17); border-left: 3px solid #f59e0b; color: #fde68a; padding: 1px 6px; margin: 1px -6px; border-radius: 2px; }}
   .hl-info {{ display: block; background: rgba(14,165,233,0.15); border-left: 3px solid #38bdf8; color: #bae6fd; padding: 1px 6px; margin: 1px -6px; border-radius: 2px; }}
   .hl-cmd {{ display: block; background: rgba(59,130,246,0.16); border-left: 3px solid #60a5fa; color: #bfdbfe; padding: 1px 6px; margin: 1px -6px; border-radius: 2px; font-weight: 600; }}
+  .vuln-ver-pill {{ display: inline-block; padding: 2px 8px; border-radius: 5px; font-family: ui-monospace, monospace; font-size: 11px; font-weight: 800; background: rgba(239,68,68,0.22); border: 1px solid rgba(248,113,113,0.6); color: #fecaca; }}
   @media (max-width: 820px) {{ .charts-grid {{ grid-template-columns: 1fr; }} }}
   @media print {{
     body {{ background: #fff; color: #0f172a; padding: 0; }}
@@ -1183,6 +1337,7 @@ class ReportGenerator:
     {pp_nav}
     {ep_nav}
     <a href="#findings">5. Findings ({data['summary']['total_findings']})</a>
+    <a href="#exploitdb">Exploit-DB PoCs ({data['summary']['exploitdb_pocs_count']})</a>
     <a href="#assets">6. Assets &amp; Ports ({data['summary']['total_assets']})</a>
     <a href="#evidence">7. Evidence Artifacts ({len(data['evidence_artifacts'])})</a>
     <a href="#raw-outputs">8. Raw Tool Results ({len(data.get('raw_tool_outputs') or [])})</a>
@@ -1206,6 +1361,7 @@ class ReportGenerator:
       <div class="kpi k-path"><div class="num">{data['summary']['dir_discovery_count']}</div><div class="lbl">PathPlunderer</div></div>
       <div class="kpi k-ep"><div class="num">{data['summary']['clean_endpoints']}</div><div class="lbl">Clean URLs</div></div>
       <div class="kpi k-crit"><div class="num">{data['summary']['highlighted_vuln_lines']}</div><div class="lbl">Vuln Lines</div></div>
+      <div class="kpi k-high"><div class="num">{data['summary']['exploitdb_pocs_count']}</div><div class="lbl">Exploit-DB PoCs</div></div>
       <div class="kpi"><div class="num">{data['summary']['tools_count']}</div><div class="lbl">Tools Run</div></div>
     </div>
 
@@ -1238,6 +1394,17 @@ class ReportGenerator:
   <section id="findings">
     <h2><span class="sec-num">5</span> Detailed Technical Findings</h2>
     {findings_html or '<p class="muted">No security findings recorded for this selection.</p>'}
+  </section>
+
+  <section id="exploitdb">
+    <h2><span class="sec-num">E</span> Exploit-DB PoC References &amp; Vulnerable Versions ({len(data.get('exploitdb_pocs') or [])})</h2>
+    <p class="muted">Metadata-only references from Exploit-DB <code>files_exploits.csv</code> (PoC name, highlighted vulnerable version, and official Exploit-DB URL). Raw exploit source code is never bundled or downloaded. Always verify distro backport status manually.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>EDB ID</th><th>PoC Name / Title</th><th>Vulnerable Version</th><th>Platform / Date / Codes</th><th>Matched On</th><th>Exploit URL</th></tr></thead>
+        <tbody>{''.join(f"<tr><td><span class='badge badge-critical'>EDB-{html.escape(p['id'])}</span></td><td>{html.escape(p['title'])}</td><td><span class='vuln-ver-pill'>{html.escape(p['vulnerable_version'])}</span></td><td class='mono-sm'>{html.escape(p['platform'])} &bull; {html.escape(p['date'])}<br/>{html.escape(p['codes'])}</td><td class='mono-sm'>{html.escape(p['matched_on'])}</td><td><a class='url-link' href='{html.escape(p['url'], quote=True)}' target='_blank' rel='noreferrer'>{html.escape(p['url'])}</a></td></tr>" for p in (data.get('exploitdb_pocs') or [])) or '<tr><td colspan="6">No matching Exploit-DB PoC metadata references recorded for this module.</td></tr>'}</tbody>
+      </table>
+    </div>
   </section>
 
   <section id="assets">
@@ -1408,6 +1575,29 @@ class ReportGenerator:
                 doc.add_picture(f["screenshot_path"], width=Inches(5.5))
             doc.add_paragraph(f"Recommended Remediation: {f['recommended_fix'] or 'Review configuration.'}")
 
+        doc.add_heading(f"Exploit-DB PoC References & Vulnerable Versions ({len(data.get('exploitdb_pocs') or [])})", level=1)
+        etbl_edb = doc.add_table(rows=1, cols=5)
+        _docx_set_table_borders(etbl_edb, "991B1B")
+        for i, h in enumerate(["EDB ID", "PoC Name / Title", "Vulnerable Version", "Platform / Date / Codes", "Exploit URL"]):
+            c = etbl_edb.rows[0].cells[i]
+            _docx_shade_cell(c, "991B1B")
+            r = c.paragraphs[0].add_run(h)
+            r.font.bold = True
+            r.font.color.rgb = RGBColor(255, 255, 255)
+        if not (data.get("exploitdb_pocs") or []):
+            rc = etbl_edb.add_row().cells
+            rc[0].text = "No matching Exploit-DB PoC metadata references recorded."
+        for ep_p in (data.get("exploitdb_pocs") or []):
+            rc = etbl_edb.add_row().cells
+            rc[0].text = f"EDB-{ep_p['id']}"
+            rc[1].text = ep_p["title"]
+            _docx_shade_cell(rc[2], "FEE2E2")
+            rv = rc[2].paragraphs[0].add_run(ep_p["vulnerable_version"])
+            rv.font.bold = True
+            rv.font.color.rgb = RGBColor(153, 27, 27)
+            rc[3].text = f"{ep_p['platform']} | {ep_p['date']} | {ep_p['codes']}"
+            rc[4].text = ep_p["url"]
+
         doc.add_heading("6. Assets & Evidence Artifacts", level=1)
         atbl = doc.add_table(rows=1, cols=5)
         _docx_set_table_borders(atbl)
@@ -1559,6 +1749,36 @@ class ReportGenerator:
                 story.append(RLImage(f["screenshot_path"], width=420, height=220, kind="proportional"))
             story.append(Paragraph(html.escape(f"Remediation: {f['recommended_fix'] or 'Review configuration.'}"), body))
             story.append(Spacer(1, 5))
+
+        # Exploit-DB PoC References & Vulnerable Versions (all modules)
+        story.append(Paragraph(f"Exploit-DB PoC References & Vulnerable Versions ({len(data.get('exploitdb_pocs') or [])})", h1))
+        edb_tbl_rows: List[List[Any]] = [["EDB ID", "PoC Name / Title", "Vulnerable Version", "Matched / Meta", "Exploit URL"]]
+        edb_ver_style = ParagraphStyle("EdbVer", parent=body, fontName="Courier-Bold", fontSize=6.8, leading=8.2, textColor=colors.HexColor("#991b1b"))
+        edb_cell_style = ParagraphStyle("EdbCell", parent=body, fontSize=6.6, leading=8.0)
+        for ep_p in (data.get("exploitdb_pocs") or []):
+            edb_tbl_rows.append([
+                Paragraph(html.escape(f"EDB-{ep_p['id']}"), edb_ver_style),
+                Paragraph(html.escape(ep_p["title"][:180]), edb_cell_style),
+                Paragraph(html.escape(ep_p["vulnerable_version"]), edb_ver_style),
+                Paragraph(html.escape(f"{ep_p['matched_on'][:60]} | {ep_p['platform']} {ep_p['date']}"), edb_cell_style),
+                Paragraph(html.escape(ep_p["url"]), edb_cell_style),
+            ])
+        if len(edb_tbl_rows) == 1:
+            edb_tbl_rows.append(["-", "No matching Exploit-DB PoC metadata references recorded.", "-", "-", "-"])
+        edb_tbl = Table(edb_tbl_rows, repeatRows=1, colWidths=[50, 166, 76, 108, 136])
+        edb_tbl_style = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#991b1b")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, 0), 7.0),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#fef2f2")]),
+        ]
+        if len(edb_tbl_rows) > 1 and (data.get("exploitdb_pocs") or []):
+            edb_tbl_style.append(("BACKGROUND", (2, 1), (2, -1), colors.HexColor("#fee2e2")))
+        edb_tbl.setStyle(TableStyle(edb_tbl_style))
+        story.append(edb_tbl)
+        story.append(Spacer(1, 8))
 
         # Section 5: Assets & Evidence
         story.append(Paragraph("5. Assets, Open Ports & Evidence Artifacts", h1))

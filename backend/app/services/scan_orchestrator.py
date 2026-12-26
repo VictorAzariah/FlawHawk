@@ -503,8 +503,11 @@ class ScanOrchestrator:
             conf = cve_item.get("confidence", intel.get("confidence", "potentially_affected"))
             caveat = f" ({cve_item['backport_caveat']})" if cve_item.get("backport_caveat") else ""
             edb_list = cve_item.get("exploit_refs") or []
-            edb_ids = ", ".join(f"EDB-{r.get('id')}" for r in edb_list[:4] if r.get("id"))
-            edb_note = f" | Public Exploit Refs: {edb_ids}" if edb_ids else ""
+            edb_lines = [
+                f"EDB-{r.get('id')} [Vulnerable: {r.get('vulnerable_version') or intel['version']}] {r.get('title', '')} — {r.get('url', '')}"
+                for r in edb_list if r.get("id")
+            ]
+            edb_note = (" | Exploit-DB PoCs (" + str(len(edb_lines)) + "): " + "; ".join(edb_lines)) if edb_lines else ""
             kev_note = " | CISA KEV: YES" if is_kev else ""
             epss_note = f" | EPSS: {cve_item['epss']:.4f}" if cve_item.get("epss") is not None else ""
             prefix = f"{title_prefix} " if title_prefix else ""
@@ -521,24 +524,48 @@ class ScanOrchestrator:
                 confidence=conf,
                 cve=cve_item["cve"],
                 cvss=float(cvss_val) if cvss_val is not None else None,
-                evidence=f"Detected banner: {raw_banner[:220]} | CPE={intel.get('cpe') or 'n/a'} | Confidence={conf}{kev_note}{epss_note}{edb_note}{caveat}",
+                evidence=f"Detected banner: {raw_banner[:220]} | CPE={intel.get('cpe') or 'n/a'} | Confidence={conf}{kev_note}{epss_note}{caveat}" + ("\n" + "\n".join(edb_lines) if edb_lines else ""),
                 affected_endpoint=affected_endpoint,
                 detection_tool="flawhawk_version_intel",
                 assessment_method="CVE / CISA KEV / FIRST EPSS / Exploit-DB Metadata Correlation",
                 evidence_source_type="version_intel",
                 reproduction_summary=f"Verify exact distro/upstream package patch level for {intel['product']} {intel['version']} on {affected_endpoint}.",
                 recommended_fix=f"Upgrade {intel['product']} or verify vendor security backport for {cve_item['cve']}.",
-                references=cve_item.get("sources") or [],
+                references=sorted(set(list(cve_item.get("sources") or []) + [r["url"] for r in edb_list if r.get("url")])),
                 assessment_run_id=run_id,
                 finding_category=category,
             )
             created += 1
 
+        # Record full Exploit-DB metadata list as a dedicated evidence artifact whenever PoCs match
+        all_intel_edb = intel.get("exploit_refs") or []
+        if all_intel_edb:
+            self._record_evidence(
+                project_id=project_id,
+                task_id="exploitdb_intel",
+                artifact_type="exploitdb_metadata",
+                tool="exploitdb",
+                tool_version="files_exploits.csv",
+                target=f"{asset} ({intel['product']} {intel['version']})",
+                executed_command=f"searchsploit -j {intel['product']} {intel['version']}",
+                summary=f"Matched {len(all_intel_edb)} Exploit-DB PoC metadata reference(s) for {intel['product']} {intel['version']}",
+                raw_output="\n".join(
+                    f"EDB-{r.get('id')} | Vulnerable Version: {r.get('vulnerable_version') or intel['version']} | "
+                    f"Platform: {r.get('platform') or '-'} | Date: {r.get('date') or '-'} | "
+                    f"PoC: {r.get('title') or ''} | URL: {r.get('url') or ''}"
+                    for r in all_intel_edb
+                ),
+            )
+
         # If Exploit-DB matched product+version directly without a CVE entry, record metadata reference finding
-        if not (intel.get("cves") or []) and (intel.get("exploit_refs") or []):
-            edb_list = intel["exploit_refs"][:5]
+        if not (intel.get("cves") or []) and all_intel_edb:
+            edb_list = all_intel_edb
             urls = [r["url"] for r in edb_list if r.get("url")]
-            summary_lines = "; ".join(f"EDB-{r.get('id')}: {r.get('title', '')[:80]}" for r in edb_list)
+            edb_lines = [
+                f"EDB-{r.get('id')} [Vulnerable: {r.get('vulnerable_version') or intel['version']}] {r.get('title', '')} — {r.get('url', '')}"
+                for r in edb_list if r.get("id")
+            ]
+            summary_lines = "; ".join(edb_lines)
             self.findings.upsert_finding(
                 project_id=project_id,
                 asset=asset,
@@ -546,11 +573,11 @@ class ScanOrchestrator:
                 domain=domain,
                 port=port,
                 service=service,
-                title=f"Exploit-DB Reference Match: {intel['product']} {intel['version']}",
-                description=f"Public Exploit-DB metadata references match the exposed banner `{raw_banner[:200]}`. Verify applicability and backport status manually: {summary_lines}",
+                title=f"Exploit-DB Reference Match: {intel['product']} {intel['version']} ({len(edb_list)} PoCs)",
+                description=f"Public Exploit-DB metadata references match the exposed banner `{raw_banner[:200]}`. Verify applicability and backport status manually:\n" + "\n".join(edb_lines),
                 severity="medium",
                 confidence="potentially_affected",
-                evidence=f"Banner: {raw_banner[:220]} | Matches: {summary_lines}",
+                evidence=f"Banner: {raw_banner[:220]} | Matches ({len(edb_list)}):\n" + "\n".join(edb_lines),
                 affected_endpoint=affected_endpoint,
                 detection_tool="flawhawk_version_intel",
                 assessment_method="Exploit-DB Metadata Index Lookup (References Only)",
@@ -1075,9 +1102,13 @@ class ScanOrchestrator:
                             n_refs = sorted(set(n_refs + list(cve_enr.get("sources") or [])))
                             edb_l = cve_enr.get("exploit_refs") or []
                             if edb_l:
-                                edb_ids = ", ".join(f"EDB-{r.get('id')}" for r in edb_l[:4] if r.get("id"))
-                                if edb_ids:
-                                    n_desc += f" | Exploit-DB Refs: {edb_ids}"
+                                n_refs = sorted(set(n_refs + [r["url"] for r in edb_l if r.get("url")]))
+                                edb_txt = "; ".join(
+                                    f"EDB-{r.get('id')} [Vulnerable: {r.get('vulnerable_version') or '-'}] {r.get('title', '')} ({r.get('url', '')})"
+                                    for r in edb_l if r.get("id")
+                                )
+                                if edb_txt:
+                                    n_desc += f" | Exploit-DB PoCs ({len(edb_l)}): {edb_txt}"
                             if cve_enr.get("kev"):
                                 n_desc += " | CISA KEV: YES"
                             if cve_enr.get("epss") is not None:
@@ -1164,9 +1195,13 @@ class ScanOrchestrator:
                                     n_refs = sorted(set(n_refs + list(cve_enr.get("sources") or [])))
                                     edb_l = cve_enr.get("exploit_refs") or []
                                     if edb_l:
-                                        edb_ids = ", ".join(f"EDB-{r.get('id')}" for r in edb_l[:4] if r.get("id"))
-                                        if edb_ids:
-                                            n_desc += f" | Exploit-DB Refs: {edb_ids}"
+                                        n_refs = sorted(set(n_refs + [r["url"] for r in edb_l if r.get("url")]))
+                                        edb_txt = "; ".join(
+                                            f"EDB-{r.get('id')} [Vulnerable: {r.get('vulnerable_version') or '-'}] {r.get('title', '')} ({r.get('url', '')})"
+                                            for r in edb_l if r.get("id")
+                                        )
+                                        if edb_txt:
+                                            n_desc += f" | Exploit-DB PoCs ({len(edb_l)}): {edb_txt}"
                                     if cve_enr.get("kev"):
                                         n_desc += " | CISA KEV: YES"
                                     if cve_enr.get("epss") is not None:

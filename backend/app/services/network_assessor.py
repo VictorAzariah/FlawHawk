@@ -54,6 +54,7 @@ from app.services.network_probes import (
     probe_postgresql_posture,
     probe_rdp_posture,
     probe_redis_posture,
+    probe_rsync_anonymous,
     probe_sip_options,
     probe_smb_posture,
     probe_smtp_posture,
@@ -132,7 +133,7 @@ class NetworkAssessor:
         )
         port_list = ports or [
             21, 22, 23, 25, 53, 67, 69, 80, 88, 110, 111, 137, 139, 143, 161, 389,
-            443, 445, 500, 636, 990, 1433, 1521, 1883, 2049, 2375, 3306, 3389,
+            443, 445, 500, 636, 873, 990, 1433, 1521, 1883, 2049, 2375, 3306, 3389,
             5060, 5432, 5672, 5900, 5985, 6379, 8080, 8443, 9200, 11211, 27017,
         ]
         svc_hints = {k: (v or "").lower() for k, v in (service_map or {}).items()}
@@ -248,6 +249,19 @@ class NetworkAssessor:
                                 "recommended_fix": "Require FTPS (AUTH TLS) or migrate file transfers to SFTP.",
                                 "method": "FlawHawk FTP FEAT TLS Inspection",
                             })
+                        if ftp_res.get("bounce_possible"):
+                            host_findings.append({
+                                "title": f"FTP Bounce Attack Vector (Third-Party PORT Accepted, Port {p})",
+                                "severity": "high",
+                                "confidence": "high",
+                                "cwe": "CWE-441",
+                                "port": p,
+                                "service": "ftp",
+                                "evidence": f"PORT 192,0,2,1,4,1 returned: {ftp_res.get('bounce_response', '')}\n{ftp_res.get('raw', '')}",
+                                "description": "FTP server accepted a third-party PORT command (RFC 5737 test IP) instead of restricting data connections to the control client IP, enabling potential FTP bounce proxying.",
+                                "recommended_fix": "Disable foreign-address PORT/EPRT commands (`port_enable=NO` or strict client-IP validation in FTP server config).",
+                                "method": "FlawHawk Non-Destructive FTP Bounce Check (PORT 192.0.2.1)",
+                            })
 
                 # 3. LDAP / LDAPS
                 if "ldap" in active_checks and self._service_matches(p, svc, (389, 636, 3268, 3269), ("ldap",)):
@@ -285,6 +299,19 @@ class NetworkAssessor:
                                         "recommended_fix": "Restrict unauthenticated LDAP directory queries.",
                                         "method": "ldapsearch -x -s base",
                                     })
+                                if ls_res.get("base_read_allowed"):
+                                    host_findings.append({
+                                        "title": f"LDAP Anonymous Base Context Read Permitted (Port {p})",
+                                        "severity": "medium",
+                                        "confidence": "high",
+                                        "cwe": "CWE-200",
+                                        "port": p,
+                                        "service": "ldaps" if use_tls else "ldap",
+                                        "evidence": f"Anonymous ldapsearch read base DN '{ls_res.get('base_dn_checked')}' with result=0.",
+                                        "description": "Directory server allowed unauthenticated reading of the base namingContext.",
+                                        "recommended_fix": "Disable anonymous directory search permissions and enforce authenticated LDAPS binds.",
+                                        "method": f"ldapsearch -x -b {ls_res.get('base_dn_checked')} -s base -z 5",
+                                    })
                             except Exception:
                                 pass
                         elif REDIS_URL:
@@ -301,6 +328,19 @@ class NetworkAssessor:
                                     "description": "Unauthenticated ldapsearch enumerated directory namingContexts.",
                                     "recommended_fix": "Restrict unauthenticated LDAP directory queries.",
                                     "method": "ldapsearch -x -s base",
+                                })
+                            if rem_ls and rem_ls.get("base_read_allowed"):
+                                host_findings.append({
+                                    "title": f"LDAP Anonymous Base Context Read Permitted (Port {p})",
+                                    "severity": "medium",
+                                    "confidence": "high",
+                                    "cwe": "CWE-200",
+                                    "port": p,
+                                    "service": "ldaps" if use_tls else "ldap",
+                                    "evidence": f"worker-network anonymous ldapsearch read base DN '{rem_ls.get('base_dn_checked')}'.",
+                                    "description": "Directory server allowed unauthenticated reading of the base namingContext.",
+                                    "recommended_fix": "Disable anonymous directory search permissions and enforce authenticated LDAPS binds.",
+                                    "method": str(rem_ls.get("command_str") or "ldapsearch -x -s base"),
                                 })
 
                 # 4. SMB & smbclient anonymous shares
@@ -355,24 +395,86 @@ class NetworkAssessor:
                                     "recommended_fix": "Disable anonymous SMB/IPC share enumeration and RestrictAnonymous.",
                                     "method": "smbclient -N -L",
                                 })
+                        nxc_out: Optional[Dict[str, Any]] = None
                         if netexec_bin:
                             try:
                                 nxc_out = await run_netexec_smb_audit(ctx, netexec_bin, target, p)
-                                if nxc_out.get("anonymous_shares"):
-                                    host_findings.append({
-                                        "title": f"NetExec Confirmed Anonymous SMB Shares (Port {p})",
-                                        "severity": "medium",
-                                        "confidence": "high",
-                                        "cwe": "CWE-284",
-                                        "port": p,
-                                        "service": "smb",
-                                        "evidence": f"nxc smb --shares (null session): {', '.join(nxc_out['shares'][:10])}",
-                                        "description": "NetExec enumerated SMB shares without valid credentials.",
-                                        "recommended_fix": "Restrict guest/null SMB sessions and enforce least-privilege share ACLs.",
-                                        "method": "nxc smb -u '' -p '' --shares",
-                                    })
                             except Exception:
-                                pass
+                                nxc_out = None
+                        elif REDIS_URL:
+                            rem_nxc = await _dispatch_net_probe("netexec", target, p)
+                            if rem_nxc and rem_nxc.get("installed"):
+                                nxc_out = rem_nxc
+                        if nxc_out:
+                            if nxc_out.get("null_auth_allowed"):
+                                host_findings.append({
+                                    "title": f"SMB Null Session Authentication Permitted (NetExec, Port {p})",
+                                    "severity": "medium",
+                                    "confidence": "high",
+                                    "cwe": "CWE-287",
+                                    "port": p,
+                                    "service": "smb",
+                                    "evidence": f"nxc smb {target} --port {p} -u '' -p '' --shares succeeded ([+]).",
+                                    "description": "NetExec confirmed unauthenticated null-session SMB logon succeeded.",
+                                    "recommended_fix": "Disable anonymous/null SMB logons via RestrictAnonymous and Samba map to guest = never.",
+                                    "method": f"nxc smb {target} --port {p} -u '' -p '' --shares",
+                                })
+                            if nxc_out.get("guest_login_allowed"):
+                                host_findings.append({
+                                    "title": f"SMB Guest User Login Permitted (NetExec, Port {p})",
+                                    "severity": "medium",
+                                    "confidence": "high",
+                                    "cwe": "CWE-287",
+                                    "port": p,
+                                    "service": "smb",
+                                    "evidence": f"nxc smb {target} --port {p} -u 'guest' -p '' --shares succeeded ([+]).",
+                                    "description": "NetExec confirmed blank-password Guest SMB authentication succeeded.",
+                                    "recommended_fix": "Disable the Guest account and disallow guest SMB access in group policy / Samba config.",
+                                    "method": f"nxc smb {target} --port {p} -u 'guest' -p '' --shares",
+                                })
+                            open_sh = nxc_out.get("open_shares") or []
+                            writable = [s for s in open_sh if "WRITE" in str(s.get("permissions", "")).upper()]
+                            readable = [s for s in open_sh if "READ" in str(s.get("permissions", "")).upper() and str(s.get("name", "")).upper() != "IPC$"]
+                            if writable or readable:
+                                sh_desc = ", ".join(f"{s['name']} ({s['permissions']}, {s['source']})" for s in open_sh[:20])
+                                host_findings.append({
+                                    "title": f"SMB Open Shares Accessible Without Valid Credentials (Port {p})",
+                                    "severity": "high" if writable else "medium",
+                                    "confidence": "high",
+                                    "cwe": "CWE-732",
+                                    "port": p,
+                                    "service": "smb",
+                                    "evidence": f"NetExec open shares: {sh_desc}",
+                                    "description": "NetExec identified readable or writable SMB shares accessible via null/guest session.",
+                                    "recommended_fix": "Remove anonymous/Everyone/Guest READ and WRITE permissions on SMB shares immediately.",
+                                    "method": f"nxc smb {target} --port {p} -u ''/'guest' -p '' --shares",
+                                })
+                            elif nxc_out.get("anonymous_shares"):
+                                host_findings.append({
+                                    "title": f"NetExec Confirmed Anonymous SMB Shares (Port {p})",
+                                    "severity": "medium",
+                                    "confidence": "high",
+                                    "cwe": "CWE-284",
+                                    "port": p,
+                                    "service": "smb",
+                                    "evidence": f"nxc smb --shares: {', '.join((nxc_out.get('shares') or [])[:15])}",
+                                    "description": "NetExec enumerated SMB shares without valid credentials.",
+                                    "recommended_fix": "Restrict guest/null SMB sessions and enforce least-privilege share ACLs.",
+                                    "method": f"nxc smb {target} --port {p} -u ''/'guest' -p '' --shares",
+                                })
+                            if nxc_out.get("smbv1_enabled"):
+                                host_findings.append({
+                                    "title": f"Legacy SMBv1 Protocol Enabled (NetExec, Port {p})",
+                                    "severity": "high",
+                                    "confidence": "high",
+                                    "cwe": "CWE-327",
+                                    "port": p,
+                                    "service": "smb",
+                                    "evidence": f"nxc smb {target} --port {p} reported SMBv1:True.",
+                                    "description": "SMBv1 is deprecated and exposed to known critical vulnerabilities (e.g., MS17-010).",
+                                    "recommended_fix": "Disable SMBv1 immediately and enforce SMBv2/SMBv3 with message signing.",
+                                    "method": f"nxc smb {target} --port {p}",
+                                })
                         if rpcclient_bin:
                             try:
                                 rpcc = await run_rpcclient_null_check(ctx, rpcclient_bin, target)
@@ -406,24 +508,29 @@ class NetworkAssessor:
                                     "recommended_fix": "Disable anonymous RPC/SAMR access via RestrictAnonymous.",
                                     "method": "rpcclient -U '' -N -c srvinfo",
                                 })
+                        e4l: Optional[Dict[str, Any]] = None
                         if enum4linux_bin and risk_norm in ("medium", "high"):
                             try:
                                 e4l = await run_enum4linux_ng_safe(ctx, enum4linux_bin, target)
-                                if e4l.get("shares"):
-                                    host_findings.append({
-                                        "title": f"Enum4linux-ng SMB Metadata Exposure (Port {p})",
-                                        "severity": "low",
-                                        "confidence": "medium",
-                                        "cwe": "CWE-200",
-                                        "port": p,
-                                        "service": "smb",
-                                        "evidence": f"Shares exposed: {', '.join(e4l['shares'][:10])}",
-                                        "description": "Unauthenticated enum4linux-ng enumerated SMB share names or OS details.",
-                                        "recommended_fix": "Harden Samba/Windows SMB anonymous enumeration policies.",
-                                        "method": "enum4linux-ng -S -O",
-                                    })
                             except Exception:
-                                pass
+                                e4l = None
+                        elif REDIS_URL and risk_norm in ("medium", "high"):
+                            rem_e4l = await _dispatch_net_probe("enum4linux_ng", target, p)
+                            if rem_e4l and rem_e4l.get("installed"):
+                                e4l = rem_e4l
+                        if e4l and e4l.get("shares"):
+                            host_findings.append({
+                                "title": f"Enum4linux-ng SMB Metadata Exposure (Port {p})",
+                                "severity": "low",
+                                "confidence": "medium",
+                                "cwe": "CWE-200",
+                                "port": p,
+                                "service": "smb",
+                                "evidence": f"Shares exposed: {', '.join((e4l.get('shares') or [])[:15])}",
+                                "description": "Unauthenticated enum4linux-ng enumerated SMB share names or OS details.",
+                                "recommended_fix": "Harden Samba/Windows SMB anonymous enumeration policies.",
+                                "method": "enum4linux-ng -S -O",
+                            })
 
                 # 5. RDP (NLA check)
                 if "rdp" in active_checks and self._service_matches(p, svc, (3389,), ("ms-wbt-server", "rdp")):
@@ -619,6 +726,19 @@ class NetworkAssessor:
                                     "description": "SMTP VRFY can disclose valid local mailbox accounts.",
                                     "recommended_fix": "Set disable_vrfy_command = yes in MTA configuration.",
                                     "method": "FlawHawk SMTP VRFY Check",
+                                })
+                            if sm.get("expn_enabled"):
+                                host_findings.append({
+                                    "title": f"SMTP EXPN Command Enabled (Port {p})",
+                                    "severity": "low",
+                                    "confidence": "high",
+                                    "cwe": "CWE-200",
+                                    "port": p,
+                                    "service": "smtp",
+                                    "evidence": sm.get("raw", ""),
+                                    "description": "SMTP EXPN expands mailing-list memberships to unauthenticated clients.",
+                                    "recommended_fix": "Disable EXPN in MTA configuration (`noexpn` / Postfix restrictions).",
+                                    "method": "FlawHawk SMTP EXPN Check",
                                 })
                     if self._service_matches(p, svc, (110, 143), ("pop3", "imap")):
                         kind = "pop3" if (p == 110 or "pop3" in svc) else "imap"
@@ -908,6 +1028,23 @@ class NetworkAssessor:
                     dhcp = await asyncio.to_thread(probe_dhcp_exposure, target, p)
                     if dhcp.get("responded"):
                         checks_run.append(f"dhcp:{p}")
+                if self._service_matches(p, svc, (873,), ("rsync",)):
+                    rs = await asyncio.to_thread(probe_rsync_anonymous, target, p)
+                    if rs.get("is_rsync"):
+                        checks_run.append(f"rsync:{p}")
+                        if rs.get("anonymous_listed"):
+                            host_findings.append({
+                                "title": f"Anonymous Rsync Module Listing Permitted (Port {p})",
+                                "severity": "medium",
+                                "confidence": "high",
+                                "cwe": "CWE-284",
+                                "port": p,
+                                "service": "rsync",
+                                "evidence": f"Modules exposed: {', '.join(rs.get('modules') or [])}\n{rs.get('raw', '')[:400]}",
+                                "description": "Rsync daemon allows unauthenticated listing of exposed backup/file modules.",
+                                "recommended_fix": "Set `list = no`, require `auth users` / `secrets file`, and restrict `hosts allow` in rsyncd.conf.",
+                                "method": "FlawHawk Rsync Anonymous Module Check",
+                            })
 
             # 14. Non-destructive Nmap NSE vuln/safe follow-up (always excludes brute/dos/exploit)
             nmap = NmapAdapter()

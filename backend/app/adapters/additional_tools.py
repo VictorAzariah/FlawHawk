@@ -445,10 +445,38 @@ async def run_ldapsearch_rootdse(ctx: Optional[TaskContext], bin_path: str, host
     scheme = "ldaps" if use_tls else "ldap"
     args = [bin_path, "-x", "-H", f"{scheme}://{host}:{port}", "-s", "base", "(objectClass=*)", "namingContexts", "defaultNamingContext", "supportedSASLMechanisms"]
     ver = (await probe_version(bin_path, ["-VV"])) or "openldap"
+    raw_parts: List[str] = []
+    cmds = [" ".join(args)]
     with tempfile.TemporaryDirectory(prefix="flawhawk_ldap_") as tmpdir:
         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=20.0, tool_version=ver)
-    naming = [ln.split(":", 1)[1].strip() for ln in res.stdout.splitlines() if ln.lower().startswith("namingcontexts:")]
-    return {"execution": res, "anonymous_rootdse": res.exit_code == 0 and ("dn:" in res.stdout.lower() or len(naming) > 0), "naming_contexts": naming}
+        raw_parts.append(f"=== LDAP ANONYMOUS BIND (ROOTDSE) ===\n{res.stdout or ''}" + (f"\n--- STDERR ---\n{res.stderr}" if res.stderr else ""))
+        naming: List[str] = []
+        default_nc = ""
+        for ln in res.stdout.splitlines():
+            low_ln = ln.lower()
+            if low_ln.startswith("namingcontexts:"):
+                naming.append(ln.split(":", 1)[1].strip())
+            elif low_ln.startswith("defaultnamingcontext:") and not default_nc:
+                default_nc = ln.split(":", 1)[1].strip()
+        anon_rootdse = res.exit_code == 0 and ("dn:" in res.stdout.lower() or len(naming) > 0)
+        base_dn = default_nc or (naming[0] if naming else "")
+        base_read_allowed = False
+        if anon_rootdse and base_dn:
+            # Safe capped read of base DN only (no user/attribute dumping)
+            base_args = [bin_path, "-x", "-H", f"{scheme}://{host}:{port}", "-b", base_dn, "-s", "base", "-z", "5", "(objectClass=*)", "dn"]
+            cmds.append(" ".join(base_args))
+            res_base = await run_managed_subprocess(ctx, base_args, cwd=tmpdir, timeout_sec=20.0, tool_version=ver)
+            raw_parts.append(f"=== LDAP ANONYMOUS BASE READ ({base_dn}) ===\n{res_base.stdout or ''}" + (f"\n--- STDERR ---\n{res_base.stderr}" if res_base.stderr else ""))
+            base_read_allowed = res_base.exit_code == 0 and "dn:" in res_base.stdout.lower()
+    res.command_str = " && ".join(cmds)
+    return {
+        "execution": res,
+        "anonymous_rootdse": anon_rootdse,
+        "base_read_allowed": base_read_allowed,
+        "base_dn_checked": base_dn,
+        "naming_contexts": naming,
+        "raw_output": "\n\n".join(raw_parts),
+    }
 
 
 async def run_showmount_exports(ctx: Optional[TaskContext], bin_path: str, host: str) -> Dict[str, Any]:
@@ -480,24 +508,85 @@ async def run_snmpwalk_explicit(ctx: Optional[TaskContext], bin_path: str, host:
 
 # --- EXTENDED NETWORK, PARAMETER, ZAP & SCOPED CLOUD WRAPPERS ---
 
-async def run_netexec_smb_audit(ctx: Optional[TaskContext], bin_path: str, host: str, port: int = 445) -> Dict[str, Any]:
-    """Read-only NetExec (`nxc`/`netexec`) null-session SMB signing & share enumeration check (zero brute force)."""
-    ver = (await probe_version(bin_path, ["--version"])) or "nxc"
-    args = [bin_path, "smb", host, "--port", str(port), "-u", "", "-p", "", "--shares"]
-    with tempfile.TemporaryDirectory(prefix="flawhawk_nxc_") as tmpdir:
-        res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=30.0, tool_version=ver)
-    shares: List[str] = []
-    for ln in res.stdout.splitlines():
-        if "READ" in ln or "WRITE" in ln or "IPC$" in ln or "ADMIN$" in ln:
-            parts = ln.split()
-            if len(parts) >= 2:
-                shares.append(parts[1] if parts[0].startswith("SMB") else parts[-2] if len(parts) >= 3 else ln.strip()[:60])
-    signing_false = "signing:False" in res.stdout or "signing: False" in res.stdout
+def _parse_nxc_smb_output(stdout: str, source_label: str) -> Dict[str, Any]:
+    auth_ok = False
+    open_shares: List[Dict[str, str]] = []
+    share_names: List[str] = []
+    signing_false = False
+    smbv1_true = False
+    in_shares_table = False
+    for raw_ln in (stdout or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        up = ln.upper()
+        if "SIGNING:FALSE" in up or "SIGNING: FALSE" in up:
+            signing_false = True
+        if "SMBV1:TRUE" in up or "SMBV1: TRUE" in up:
+            smbv1_true = True
+        if "[+]" in ln and not any(bad in up for bad in ("STATUS_ACCESS_DENIED", "STATUS_LOGON_FAILURE", "STATUS_ACCOUNT_DISABLED", "STATUS_LOGON_TYPE_NOT_GRANTED")):
+            auth_ok = True
+        if "-----" in ln and in_shares_table:
+            continue
+        if "SHARE" in up and "PERMISSIONS" in up:
+            in_shares_table = True
+            continue
+        if in_shares_table or ("READ" in up or "WRITE" in up):
+            m = re.search(r"^\s*SMB\s+\S+\s+\d+\s+\S+\s+(\S+)\s+(READ(?:,WRITE)?|WRITE(?:,READ)?)\b", ln, re.IGNORECASE)
+            if m:
+                sname, perms = m.group(1), m.group(2).upper()
+                share_names.append(sname)
+                open_shares.append({"name": sname, "permissions": perms, "source": source_label})
+            elif re.search(r"\b(IPC\$|ADMIN\$|C\$|NETLOGON|SYSVOL)\b", up):
+                parts = ln.split()
+                if len(parts) >= 5:
+                    share_names.append(parts[4])
     return {
-        "execution": res,
-        "shares": sorted(set(shares)),
+        "auth_ok": auth_ok,
+        "shares": sorted(set(share_names)),
+        "open_shares": open_shares,
         "signing_disabled": signing_false,
-        "anonymous_shares": len(shares) > 0,
+        "smbv1_enabled": smbv1_true,
+    }
+
+
+async def run_netexec_smb_audit(ctx: Optional[TaskContext], bin_path: str, host: str, port: int = 445) -> Dict[str, Any]:
+    """Read-only NetExec (`nxc`/`netexec`) null-session, guest-login, signing, SMBv1 & open-share audit (zero brute force)."""
+    ver = (await probe_version(bin_path, ["--version"])) or "nxc"
+    args_null = [bin_path, "smb", host, "--port", str(port), "-u", "", "-p", "", "--shares"]
+    args_guest = [bin_path, "smb", host, "--port", str(port), "-u", "guest", "-p", "", "--shares"]
+    with tempfile.TemporaryDirectory(prefix="flawhawk_nxc_") as tmpdir:
+        res_null = await run_managed_subprocess(ctx, args_null, cwd=tmpdir, timeout_sec=35.0, tool_version=ver)
+        res_guest = await run_managed_subprocess(ctx, args_guest, cwd=tmpdir, timeout_sec=35.0, tool_version=ver)
+    p_null = _parse_nxc_smb_output(res_null.stdout or "", "null")
+    p_guest = _parse_nxc_smb_output(res_guest.stdout or "", "guest")
+
+    seen_open: set[tuple[str, str, str]] = set()
+    open_shares: List[Dict[str, str]] = []
+    for sh in p_null["open_shares"] + p_guest["open_shares"]:
+        k = (sh["name"].lower(), sh["permissions"], sh["source"])
+        if k not in seen_open:
+            seen_open.add(k)
+            open_shares.append(sh)
+
+    all_shares = sorted(set(p_null["shares"] + p_guest["shares"]))
+    raw_output = (
+        f"=== NXC SMB NULL SESSION ({res_null.command_str}) ===\n{res_null.stdout or ''}"
+        + (f"\n--- STDERR ---\n{res_null.stderr}" if res_null.stderr else "")
+        + f"\n\n=== NXC SMB GUEST LOGIN ({res_guest.command_str}) ===\n{res_guest.stdout or ''}"
+        + (f"\n--- STDERR ---\n{res_guest.stderr}" if res_guest.stderr else "")
+    )
+    res_null.command_str = f"{res_null.command_str} && {res_guest.command_str}"
+    return {
+        "execution": res_null,
+        "null_auth_allowed": p_null["auth_ok"],
+        "guest_login_allowed": p_guest["auth_ok"],
+        "shares": all_shares,
+        "open_shares": open_shares,
+        "signing_disabled": p_null["signing_disabled"] or p_guest["signing_disabled"],
+        "smbv1_enabled": p_null["smbv1_enabled"] or p_guest["smbv1_enabled"],
+        "anonymous_shares": len(all_shares) > 0 or len(open_shares) > 0,
+        "raw_output": raw_output,
     }
 
 

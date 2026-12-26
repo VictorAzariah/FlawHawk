@@ -155,7 +155,8 @@ _NEG_GUARD_RE = re.compile(
     re.IGNORECASE,
 )
 _VULN_HIGH_RE = re.compile(
-    r"(?:\bCVE-\d{4}-\d{4,7}\b|\bCWE-\d+\b|\bMS\d{2}-\d{3}\b|"
+    r"(?:\bCVE-\d{4}-\d{4,7}\b|\bCWE-\d+\b|\bMS\d{2}-\d{3}\b|\bEDB-\d+\b|"
+    r"exploit-db\.com/exploits/\d+|"
     r"\b(?:VULNERABLE|LIKELY VULNERABLE|Pwn3d!|EXPLOIT(?:ABLE)?|DCSync|Kerberoast(?:able)?|"
     r"AS-?REP\s*Roast|Unconstrained\s+Delegation|GenericAll|WriteDacl|EternalBlue|"
     r"Zerologon|PrintNightmare|Heartbleed|POODLE|DROWN|ROBOT|Logjam|FREAK|SWEET32|"

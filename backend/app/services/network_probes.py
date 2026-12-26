@@ -70,17 +70,40 @@ def probe_ftp_posture(host: str, port: int = 21, timeout_sec: float = 4.0) -> Di
             u_resp = sock.recv(1024).decode("ascii", errors="ignore").strip()
             anon_ok = False
             p_resp = ""
+            bounce_resp = ""
+            bounce_possible = False
             if u_resp.startswith("331"):
                 sock.sendall(b"PASS anonymous@audit.local\r\n")
                 p_resp = sock.recv(1024).decode("ascii", errors="ignore").strip()
                 anon_ok = p_resp.startswith("230")
             elif u_resp.startswith("230"):
                 anon_ok = True
+            # Non-destructive FTP bounce check using RFC 5737 TEST-NET-1 (192.0.2.1); never issues LIST/RETR
+            if anon_ok:
+                try:
+                    sock.sendall(b"PORT 192,0,2,1,4,1\r\n")
+                    bounce_resp = sock.recv(1024).decode("ascii", errors="ignore").strip()
+                    bounce_possible = bounce_resp.startswith("200")
+                except OSError:
+                    pass
             try:
                 sock.sendall(b"QUIT\r\n")
             except OSError:
                 pass
-            return {"is_ftp": True, "banner": banner, "has_tls": has_tls, "anonymous_allowed": anon_ok, "raw": f"Banner: {banner}\nFEAT: {feat}\nUSER: {u_resp}\nPASS: {p_resp}".strip()}
+            raw_lines = [f"Banner: {banner}", f"FEAT: {feat}", f"USER: {u_resp}"]
+            if p_resp:
+                raw_lines.append(f"PASS: {p_resp}")
+            if bounce_resp:
+                raw_lines.append(f"PORT 192,0,2,1,4,1: {bounce_resp}")
+            return {
+                "is_ftp": True,
+                "banner": banner,
+                "has_tls": has_tls,
+                "anonymous_allowed": anon_ok,
+                "bounce_possible": bounce_possible,
+                "bounce_response": bounce_resp,
+                "raw": "\n".join(raw_lines),
+            }
     except Exception as exc:
         return {"is_ftp": False, "error": str(exc)}
 
@@ -318,6 +341,8 @@ def probe_smtp_posture(host: str, port: int = 25, timeout_sec: float = 4.0) -> D
             has_starttls = "STARTTLS" in ehlo.upper()
             sock.sendall(b"VRFY root\r\n")
             vrfy = sock.recv(512).decode("ascii", errors="ignore").strip()
+            sock.sendall(b"EXPN root\r\n")
+            expn = sock.recv(512).decode("ascii", errors="ignore").strip()
             try:
                 sock.sendall(b"QUIT\r\n")
             except OSError:
@@ -327,7 +352,8 @@ def probe_smtp_posture(host: str, port: int = 25, timeout_sec: float = 4.0) -> D
                 "banner": banner,
                 "has_starttls": has_starttls,
                 "vrfy_enabled": vrfy.startswith(("250", "252")),
-                "raw": f"Banner: {banner}\nEHLO: {ehlo}\nVRFY: {vrfy}",
+                "expn_enabled": expn.startswith(("250", "252")),
+                "raw": f"Banner: {banner}\nEHLO: {ehlo}\nVRFY: {vrfy}\nEXPN: {expn}",
             }
     except Exception as exc:
         return {"is_smtp": False, "error": str(exc)}
@@ -549,3 +575,35 @@ def probe_dhcp_exposure(host: str, port: int = 67, timeout_sec: float = 2.5) -> 
             return {"responded": len(resp) >= 240, "response_bytes": len(resp)}
     except Exception as exc:
         return {"responded": False, "error": str(exc)}
+
+
+def probe_rsync_anonymous(host: str, port: int = 873, timeout_sec: float = 4.0) -> Dict[str, Any]:
+    """Non-destructive rsync daemon greeting & anonymous module-name listing (zero file access)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_sec) as sock:
+            banner = sock.recv(256).decode("ascii", errors="ignore").strip()
+            if not banner.startswith("@RSYNCD:"):
+                return {"is_rsync": False, "banner": banner}
+            sock.sendall((banner.split()[0] + "\n").encode("ascii", errors="ignore"))
+            sock.sendall(b"\n")
+            chunks: List[str] = []
+            for _ in range(4):
+                try:
+                    data = sock.recv(2048)
+                    if not data:
+                        break
+                    txt = data.decode("ascii", errors="ignore")
+                    chunks.append(txt)
+                    if "@RSYNCD: EXIT" in txt:
+                        break
+                except OSError:
+                    break
+            raw = "".join(chunks)
+            modules = [
+                ln.split("\t", 1)[0].strip()
+                for ln in raw.splitlines()
+                if ln.strip() and not ln.strip().startswith("@RSYNCD")
+            ]
+            return {"is_rsync": True, "banner": banner, "modules": modules[:30], "anonymous_listed": len(modules) > 0, "raw": f"{banner}\n{raw}".strip()}
+    except Exception as exc:
+        return {"is_rsync": False, "error": str(exc)}
