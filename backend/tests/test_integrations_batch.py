@@ -494,7 +494,43 @@ def test_iis_normalization_nikto_stdout_archive_noise_and_colorful_report(api_cl
     html_txt = html_path.read_text(encoding="utf-8")
     assert "PathPlunderer &amp; Directory Discovery Results" in html_txt
     assert "http://example.com/_vti_cnf" in html_txt
-    assert "All Tools Results" in html_txt
+    assert html_txt.find("All Tools Results") != -1
     assert "Severity Donut" in html_txt
     assert docx_path.is_file() and docx_path.stat().st_size > 1000
     assert pdf_path.is_file() and pdf_path.stat().st_size > 1000
+
+
+def test_pathplunderer_medium_command_and_redirect_force():
+    from app.adapters.path_discovery import build_safe_pathplunderer_command, _url_redirects
+
+    cmd_med = build_safe_pathplunderer_command(
+        "PathPlunderer.py", "https://target.com", "common.txt", "", risk_level="medium", force=False
+    )
+    assert cmd_med == [
+        "PathPlunderer.py", "-m", "dir", "-u", "https://target.com", "-w", "common.txt",
+        "--wayback", "--wayback-filter-status", "200,301,403",
+        "--param-mine", "--secrets", "--probe", "-k", "--random-agent",
+    ]
+    cmd_med_force = build_safe_pathplunderer_command(
+        "pathplunderer", "https://target.com", "common.txt", "", risk_level="medium", force=True
+    )
+    assert "--force" in cmd_med_force
+
+    # Low stays strictly safe
+    cmd_low = build_safe_pathplunderer_command(
+        "pathplunderer", "https://target.com", "common.txt", "out.json", risk_level="low"
+    )
+    assert "--no-crawl" in cmd_low and "--secrets" not in cmd_low and "--param-mine" not in cmd_low
+
+    # Redirect detection returns True on 301 + Location, False on 200
+    resp_redir = MagicMock(status_code=301, headers={"location": "https://target.com/login"})
+    resp_ok = MagicMock(status_code=200, headers={})
+    inst = AsyncMock()
+    inst.__aenter__ = AsyncMock(return_value=inst)
+    inst.__aexit__ = AsyncMock(return_value=False)
+    inst.get = AsyncMock(return_value=resp_redir)
+    with patch("app.adapters.path_discovery.httpx.AsyncClient", return_value=inst):
+        assert asyncio.run(_url_redirects("http://target.com")) is True
+    inst.get = AsyncMock(return_value=resp_ok)
+    with patch("app.adapters.path_discovery.httpx.AsyncClient", return_value=inst):
+        assert asyncio.run(_url_redirects("https://target.com")) is False

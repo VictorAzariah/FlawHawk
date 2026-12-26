@@ -30,14 +30,36 @@ from app.core.task_engine import TaskContext
 FORBIDDEN_PATHPLUNDERER_FLAGS = {
     "--bypass-403",
     "--bypass-only",
-    "--param-mine",
-    "--secrets",
     "--thorough",
     "--smart",
     "fuzz",
     "xmlrpc",
     "cloud",
 }
+
+MEDIUM_PATHPLUNDERER_EXTRA_FLAGS = [
+    "--wayback",
+    "--wayback-filter-status",
+    "200,301,403",
+    "--param-mine",
+    "--secrets",
+    "--probe",
+    "-k",
+    "--random-agent",
+]
+
+
+async def _url_redirects(base_url: str, *, proxy_url: str = "", timeout_sec: float = 6.0) -> bool:
+    """Return True if the given target URL responds with an HTTP 3xx redirect."""
+    kwargs: Dict[str, Any] = {"verify": False, "follow_redirects": False, "timeout": timeout_sec}
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    try:
+        async with httpx.AsyncClient(**kwargs) as client:
+            resp = await client.get(base_url)
+            return resp.status_code in (301, 302, 303, 307, 308) and bool(resp.headers.get("location"))
+    except Exception:
+        return False
 
 
 @dataclass
@@ -84,36 +106,56 @@ def build_safe_pathplunderer_command(
     rate_limit_rps: float = 2.0,
     threads: int = 2,
     timeout_sec: int = 10,
+    risk_level: str = "low",
+    force: bool = False,
 ) -> List[str]:
-    """Construct validated CLI command preview for safe PathPlunderer `-m dir` execution."""
+    """Construct validated CLI command preview for PathPlunderer `-m dir` (low=safe-only, medium=full requested flags)."""
     import sys
 
+    r_lvl = (risk_level or "low").lower().strip()
     safe_rps = max(0.5, min(float(rate_limit_rps), 10.0))
     safe_threads = max(1, min(int(threads), 4))
     prefix = [sys.executable, "-m", "pathplunderer"] if "pathplunderer" in tool_path else [tool_path]
-    args = prefix + [
-        "-m",
-        "dir",
-        "-u",
-        target_url,
-        "-w",
-        wordlist_path,
-        "-t",
-        str(safe_threads),
-        "--rate-limit",
-        str(safe_rps),
-        "--timeout",
-        str(max(2, min(int(timeout_sec), 30))),
-        "--no-recurse",
-        "--no-crawl",
-        "--auto-throttle",
-        "--np",
-        "--nc",
-        "-q",
-        "-o",
-        output_file,
-        "--json",
-    ]
+    if r_lvl == "medium":
+        args = prefix + [
+            "-m",
+            "dir",
+            "-u",
+            target_url,
+            "-w",
+            wordlist_path,
+            *MEDIUM_PATHPLUNDERER_EXTRA_FLAGS,
+        ]
+        if force:
+            args.append("--force")
+        if output_file:
+            args.extend(["-o", output_file, "--json"])
+    else:
+        args = prefix + [
+            "-m",
+            "dir",
+            "-u",
+            target_url,
+            "-w",
+            wordlist_path,
+            "-t",
+            str(safe_threads),
+            "--rate-limit",
+            str(safe_rps),
+            "--timeout",
+            str(max(2, min(int(timeout_sec), 30))),
+            "--no-recurse",
+            "--no-crawl",
+            "--auto-throttle",
+            "--np",
+            "--nc",
+            "-q",
+            "-o",
+            output_file,
+            "--json",
+        ]
+        if force:
+            args.append("--force")
     for tok in args:
         if tok in FORBIDDEN_PATHPLUNDERER_FLAGS:
             raise UnsafeArgumentError(f"Disallowed PathPlunderer argument: {tok}")
@@ -310,12 +352,19 @@ class DirectoryDiscoveryService:
         threads: int,
         proxy_url: str = "",
         max_entries: int = 4700,
-    ) -> List[DiscoveredEndpoint]:
-        """Run bundled PathPlunderer v4.3 in-process with strict safe options."""
+        risk_level: str = "low",
+        force: Optional[bool] = None,
+    ) -> tuple[List[DiscoveredEndpoint], List[Dict[str, Any]], str]:
+        """Run bundled PathPlunderer v4.3 in-process (`medium` uses full requested flags + `--force` on redirect)."""
         from pathplunderer.modes.dir.scanner import PathPlunderer
 
+        r_lvl = (risk_level or "low").lower().strip()
+        is_medium = r_lvl == "medium"
+        use_force = await _url_redirects(base_url, proxy_url=proxy_url) if force is None else bool(force)
+        if use_force and ctx:
+            ctx.log(f"Target URL {base_url} redirects; enabling PathPlunderer --force.")
+
         with tempfile.TemporaryDirectory(prefix="flawhawk_pp_") as tmpdir:
-            # Cap oversized wordlists gracefully for low-resource responsiveness unless custom
             wl_p = Path(wordlist_path)
             lines = [ln for ln in wl_p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip() and not ln.strip().startswith("#")]
             capped_wl = Path(tmpdir) / "bounded_wordlist.txt"
@@ -324,36 +373,49 @@ class DirectoryDiscoveryService:
             out_json = str(Path(tmpdir) / "pp_results.jsonl")
             safe_threads = max(1, min(int(threads), 4))
             safe_rps = max(0.5, min(float(rate_limit_rps), 25.0))
+            force_tok = " --force" if use_force else ""
+            if is_medium:
+                cmd_display = (
+                    f"pathplunderer -m dir -u {base_url} -w {wl_p.name} "
+                    f"--wayback --wayback-filter-status 200,301,403 --param-mine --secrets --probe -k --random-agent{force_tok}"
+                )
+            else:
+                cmd_display = (
+                    f"pathplunderer -m dir -u {base_url} -w {wl_p.name} "
+                    f"-t {safe_threads} --rate-limit {safe_rps} --no-recurse --no-crawl --auto-throttle{force_tok}"
+                )
 
             if ctx:
-                ctx.update(
-                    executed_command=f"internal:pathplunderer.PathPlunderer(url={base_url}, wordlist={wl_p.name}, threads={safe_threads}, rate_limit={safe_rps}, no_recursion=True, crawl=False, bypass_403=False, extract_secrets=False)",
-                    tool_version="4.3",
-                    status="running",
-                )
-                ctx.log(f"Running bundled PathPlunderer v4.3 (-m dir safe profile) on {base_url} using {wl_p.name} ({len(lines[:max_entries])} entries)")
+                ctx.update(executed_command=cmd_display, tool_version="4.3", status="running")
+                ctx.log(f"Running bundled PathPlunderer v4.3 ({r_lvl} profile): {cmd_display} ({len(lines[:max_entries])} words)")
 
             scanner = PathPlunderer(
                 url=base_url,
                 wordfile=str(capped_wl),
                 threads=safe_threads,
-                rate_limit=safe_rps,
-                auto_throttle=True,
+                rate_limit=(0.0 if is_medium else safe_rps),
+                auto_throttle=not is_medium,
                 proxy_url=proxy_url,
                 insecure=True,
-                timeout=8,
+                timeout=10,
                 follow_redirect=False,
+                force=use_force,
+                random_agent=is_medium,
                 bypass_403=False,
                 bypass_only=False,
-                wayback=False,
+                wayback=is_medium,
                 wayback_only=False,
-                extract_secrets=False,
-                extract_links=False,
-                probe=False,
-                param_mine=False,
-                crawl=False,
+                wayback_filter_status=([200, 301, 403] if is_medium else None),
+                extract_secrets=is_medium,
+                extract_links=is_medium,
+                probe=is_medium,
+                param_mine=is_medium,
+                crawl=is_medium,
                 no_recursion=True,
                 smart_recurse=False,
+                max_crawl_depth=2 if is_medium else 0,
+                max_crawl_pages=120 if is_medium else 0,
+                max_crawl_requests=400 if is_medium else 0,
                 quiet=True,
                 no_progress=True,
                 no_color=True,
@@ -361,19 +423,19 @@ class DirectoryDiscoveryService:
                 output_jsonl=out_json,
             )
 
-            # Bridge FlawHawk TaskContext pause/resume/cancellation to PathPlunderer's threading events
+            # Bridge FlawHawk TaskContext pause/resume/cancel-process to PathPlunderer's threading events
             stop_watcher = None
             if ctx:
                 async def _watch_cancel() -> None:
                     while True:
-                        if ctx.cancelled or ctx.engine.emergency_stopped:
+                        if ctx.is_step_cancelled():
                             if hasattr(scanner, "_stop"):
                                 scanner._stop.set()
                             if hasattr(scanner, "_pause"):
                                 scanner._pause.set()
                             break
                         if hasattr(scanner, "_pause"):
-                            if ctx.paused or ctx.engine.global_paused:
+                            if (not ctx.pause_event.is_set()) or ctx.engine.global_paused:
                                 scanner._pause.clear()
                             else:
                                 scanner._pause.set()
@@ -404,6 +466,8 @@ class DirectoryDiscoveryService:
             for r in getattr(scanner, "results", []):
                 u = str(getattr(r, "url", "") or "")
                 if u:
+                    dsrc = str(getattr(r, "discovery_source", "") or "").strip().lower()
+                    src_label = f"pathplunderer_{dsrc}" if dsrc and "pathplunderer" not in dsrc else "pathplunderer_v4.3"
                     eps.append(
                         DiscoveredEndpoint(
                             url=u,
@@ -411,12 +475,13 @@ class DirectoryDiscoveryService:
                             status_code=int(getattr(r, "status", 200)),
                             content_length=int(getattr(r, "size", 0)),
                             content_type=str(getattr(r, "content_type", "")),
-                            source_tool="pathplunderer_v4.3",
+                            source_tool=src_label,
                         )
                     )
+            secrets_found = [s for s in (getattr(scanner, "all_secrets", None) or []) if isinstance(s, dict)]
             if ctx:
                 ctx.update(urls_discovered=len(eps))
-            return eps
+            return eps, secrets_found, cmd_display
 
     async def discover(
         self,
@@ -430,6 +495,7 @@ class DirectoryDiscoveryService:
         proxy_url: str = "",
         custom_paths: Optional[Dict[str, str]] = None,
         custom_tool_args: Optional[Dict[str, str]] = None,
+        risk_level: str = "low",
     ) -> Dict[str, Any]:
         wl_info = detect_common_wordlist(custom_wordlist)
         wordlist_path = wl_info.get("path")
@@ -453,16 +519,25 @@ class DirectoryDiscoveryService:
 
             if tool == "pathplunderer":
                 try:
-                    eps = await self._run_internal_pathplunderer(
+                    eps, secrets_found, cmd_display = await self._run_internal_pathplunderer(
                         ctx,
                         base_url,
                         wordlist_path,
                         rate_limit_rps=rate_limit_rps,
                         threads=threads,
                         proxy_url=proxy_url,
+                        risk_level=risk_level,
                     )
-                    attempts.append({"tool": "pathplunderer", "status": "completed", "detail": f"Found {len(eps)} endpoints"})
-                    return {"tool_used": "pathplunderer", "wordlist": wl_info, "attempts": attempts, "endpoints": eps, "execution": None}
+                    attempts.append({"tool": "pathplunderer", "status": "completed", "detail": f"Found {len(eps)} endpoints, {len(secrets_found)} secret(s)"})
+                    return {
+                        "tool_used": "pathplunderer",
+                        "wordlist": wl_info,
+                        "attempts": attempts,
+                        "endpoints": eps,
+                        "secrets": secrets_found,
+                        "command_str": cmd_display,
+                        "execution": None,
+                    }
                 except Exception as exc:
                     attempts.append({"tool": "pathplunderer", "status": "failed", "detail": str(exc)})
                     if ctx:

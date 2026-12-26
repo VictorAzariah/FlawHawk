@@ -1188,11 +1188,13 @@ class ScanOrchestrator:
                 proxy_url=eff_proxy,
                 custom_paths=custom_paths,
                 custom_tool_args=custom_tool_args,
+                risk_level=risk_level,
             )
             used = str(dir_summary.get("tool_used") or "pathplunderer")
             self.db.record_tool_execution(used, status="completed", duration_sec=time.monotonic() - t0)
             eps = dir_summary.get("endpoints") or []
-            if eps:
+            pp_secrets = dir_summary.get("secrets") or []
+            if eps or pp_secrets:
                 self._record_evidence(
                     project_id=project_id,
                     task_id=ctx.task_id,
@@ -1200,9 +1202,29 @@ class ScanOrchestrator:
                     tool=used,
                     tool_version="4.3" if "pathplunderer" in used else "",
                     target=url,
-                    executed_command=str((dir_summary.get("execution") or {}).command_str if hasattr(dir_summary.get("execution"), "command_str") else f"{used} -u {url}"),
-                    summary=f"Discovered {len(eps)} path(s): " + ", ".join(f"{e.path} ({e.status_code})" for e in eps[:18]),
+                    executed_command=str(
+                        dir_summary.get("command_str")
+                        or (dir_summary.get("execution").command_str if getattr(dir_summary.get("execution"), "command_str", None) else f"{used} -u {url}")
+                    ),
+                    summary=f"Discovered {len(eps)} path(s), {len(pp_secrets)} secret(s): " + ", ".join(f"{e.path} ({e.status_code})" for e in eps[:18]),
                 )
+            for sec_item in pp_secrets[:30]:
+                sec_kind = str(sec_item.get("type") or sec_item.get("name") or sec_item.get("kind") or "Potential Secret")
+                sec_url = str(sec_item.get("url") or url)
+                raw_val = str(sec_item.get("value") or sec_item.get("match") or sec_item.get("secret") or "")
+                masked = (raw_val[:4] + "..." + raw_val[-2:]) if len(raw_val) > 8 else "[redacted]"
+                self.findings.upsert_finding(
+                    project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
+                    service="http/https", title=f"Potential Secret Detected ({sec_kind})",
+                    description=f"PathPlunderer secret scanner flagged a potential {sec_kind} at {sec_url}. Verify manually and rotate if valid.",
+                    severity="high", confidence="medium", cwe="CWE-798",
+                    evidence=f"Type: {sec_kind} | URL: {sec_url} | Match (redacted): {masked}",
+                    affected_endpoint=sec_url, detection_tool="pathplunderer",
+                    tool_version="4.3", assessment_method=str(dir_summary.get("command_str") or "pathplunderer --secrets"),
+                    recommended_fix="Remove hardcoded credentials/tokens from public responses and rotate any exposed secrets immediately.",
+                    assessment_run_id=run_id,
+                )
+                findings_created += 1
             ctx.update(urls_discovered=len(eps))
             _HIGH_SENS = {".env", ".git/head", "phpinfo.php", "web.config", ".htpasswd", "wp-config.php", "wp-config.php.bak"}
             _MED_SENS = {"_vti_cnf", "_vti_bin", "cgi-bin", "server-status", "server-info", "admin", "administrator", "backup", "backups", "config", "db", "debug", "logs", ".htaccess"}
@@ -2826,6 +2848,7 @@ class ScanOrchestrator:
                         threads=req.concurrency,
                         custom_paths=self._get_custom_tool_paths(),
                         custom_tool_args=req.custom_tool_args,
+                        risk_level=getattr(req, "risk_level", "medium"),
                     )
                     self._finish_run(req.project_id, run_id, "completed")
                     return {
