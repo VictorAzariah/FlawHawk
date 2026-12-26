@@ -1,6 +1,8 @@
 """
 Professional HTML, DOCX, and PDF Report Generator for FlawHawk.
-Supports project-level and scan/run-level reporting, embeds evidence, exact commands,
+Supports project-level and scan/run-level reporting with colorful, organized layouts,
+inline SVG charts, ALL tools results summary, dedicated PathPlunderer / directory discovery
+tables, clean discovered endpoints & suspected parameters, evidence artifacts, exact commands,
 and safe screenshots inside SCREENSHOTS_DIR while strictly redacting all secrets.
 """
 
@@ -9,11 +11,15 @@ from __future__ import annotations
 import base64
 import html
 import json
+import math
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from docx import Document
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import LETTER
@@ -26,6 +32,127 @@ from app.core.scope_engine import ScopeEngine
 from app.core.security import SecretVault, redact_secrets
 from app.core.severity_engine import SEVERITY_ORDER
 from app.reports._logo_data import FLAWHAWK_LOGO_B64
+
+_NOISY_URL_RE = re.compile(r"(.{6,20}?)\1{3,}|union\s+all\s+select|createelement\(|onfocus=|eval\(atob", re.IGNORECASE)
+_SENSITIVE_PATH_HINTS = (
+    ".env", ".git", "phpinfo", "server-status", "server-info", "web.config", ".htpasswd",
+    ".htaccess", "wp-config", "_vti_cnf", "_vti_bin", "cgi-bin", "aspnet_client",
+    "admin", "backup", "config", "debug", "logs", "robots.txt", "sitemap.xml",
+    "swagger", "openapi", "api-docs", "graphql", "templates", "uploads",
+)
+_SEV_COLORS = {
+    "critical": "#ef4444",
+    "high": "#f97316",
+    "medium": "#eab308",
+    "low": "#38bdf8",
+    "informational": "#94a3b8",
+}
+_TOOL_PALETTE = ["#22d3ee", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#60a5fa", "#fb923c", "#4ade80", "#c084fc", "#f87171"]
+
+
+def _is_sensitive_path(url: str) -> bool:
+    low = (url or "").lower()
+    return any(tok in low for tok in _SENSITIVE_PATH_HINTS)
+
+
+def _is_clean_report_url(url: str) -> bool:
+    return len(url or "") <= 220 and not _NOISY_URL_RE.search(url or "")
+
+
+def _status_color(code: Optional[int]) -> str:
+    if code is None:
+        return "#64748b"
+    if 200 <= code < 300:
+        return "#10b981"
+    if 300 <= code < 400:
+        return "#06b6d4"
+    if code in (401, 403):
+        return "#f59e0b"
+    return "#f43f5e"
+
+
+def _status_pill_html(code: Optional[int]) -> str:
+    if code is None:
+        return '<span class="pill pill-muted">—</span>'
+    if 200 <= code < 300:
+        cls = "pill-ok"
+    elif 300 <= code < 400:
+        cls = "pill-cyan"
+    elif code in (401, 403):
+        cls = "pill-amber"
+    else:
+        cls = "pill-rose"
+    return f'<span class="pill {cls}">{int(code)}</span>'
+
+
+def _build_severity_donut_svg(sev: Dict[str, int]) -> str:
+    total = sum(int(sev.get(k, 0)) for k in ("critical", "high", "medium", "low", "informational"))
+    cx, cy, r, sw = 72, 72, 52, 18
+    if total <= 0:
+        return (
+            f'<svg width="144" height="144" viewBox="0 0 144 144" aria-label="Severity Donut">'
+            f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="#1e293b" stroke-width="{sw}"/>'
+            f'<text x="{cx}" y="{cy + 4}" text-anchor="middle" fill="#94a3b8" font-size="13" font-weight="700">0</text>'
+            f'</svg>'
+        )
+    circ = 2 * math.pi * r
+    offset = 0.0
+    arcs: List[str] = []
+    for k in ("critical", "high", "medium", "low", "informational"):
+        val = int(sev.get(k, 0))
+        if val <= 0:
+            continue
+        seg = (val / total) * circ
+        arcs.append(
+            f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{_SEV_COLORS[k]}" '
+            f'stroke-width="{sw}" stroke-dasharray="{seg:.2f} {circ:.2f}" '
+            f'stroke-dashoffset="{-offset:.2f}" transform="rotate(-90 {cx} {cy})"/>'
+        )
+        offset += seg
+    return (
+        f'<svg width="144" height="144" viewBox="0 0 144 144" aria-label="Severity Donut">'
+        f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="#1e293b" stroke-width="{sw}"/>'
+        + "".join(arcs)
+        + f'<text x="{cx}" y="{cy - 2}" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="800">{total}</text>'
+        + f'<text x="{cx}" y="{cy + 14}" text-anchor="middle" fill="#94a3b8" font-size="9" letter-spacing="0.08em">FINDINGS</text>'
+        + "</svg>"
+    )
+
+
+def _build_tool_bars_html(counts: List[Dict[str, Any]]) -> str:
+    if not counts:
+        return '<p class="muted">No tool findings recorded yet.</p>'
+    max_v = max(int(c["count"]) for c in counts) or 1
+    rows: List[str] = []
+    for i, item in enumerate(counts[:12]):
+        color = _TOOL_PALETTE[i % len(_TOOL_PALETTE)]
+        pct = max(4.0, (int(item["count"]) / max_v) * 100.0)
+        rows.append(
+            f'<div class="bar-row">'
+            f'<div class="bar-label" title="{html.escape(item["tool"])}">{html.escape(item["tool"])}</div>'
+            f'<div class="bar-track"><div class="bar-fill" style="width:{pct:.1f}%;background:{color};"></div></div>'
+            f'<div class="bar-val">{int(item["count"])}</div>'
+            f'</div>'
+        )
+    return "".join(rows)
+
+
+def _docx_shade_cell(cell: Any, hex_color: str) -> None:
+    shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color.lstrip("#")}"/>')
+    cell._tc.get_or_add_tcPr().append(shading)
+
+
+def _docx_set_table_borders(table: Any, color_hex: str = "CBD5E1") -> None:
+    tblPr = table._tbl.tblPr
+    borders = OxmlElement("w:tblBorders")
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{side}")
+        el.set(qn("w:val"), "single")
+        el.set(qn("w:sz"), "4")
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), color_hex.lstrip("#"))
+        borders.append(el)
+    tblPr.append(borders)
 
 
 class ReportGenerator:
@@ -123,7 +250,9 @@ class ReportGenerator:
                 findings = rows_to_dicts(conn.execute("SELECT * FROM findings WHERE project_id = ?", (project_id,)).fetchall())
                 runs = rows_to_dicts(conn.execute("SELECT * FROM assessment_runs WHERE project_id = ? ORDER BY started_at DESC", (project_id,)).fetchall())
             tasks = rows_to_dicts(conn.execute("SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at DESC LIMIT 100", (project_id,)).fetchall())
-            evidence_rows = rows_to_dicts(conn.execute("SELECT * FROM evidence_artifacts WHERE project_id = ? ORDER BY created_at DESC LIMIT 50", (project_id,)).fetchall())
+            evidence_rows = rows_to_dicts(conn.execute("SELECT * FROM evidence_artifacts WHERE project_id = ? ORDER BY created_at DESC LIMIT 100", (project_id,)).fetchall())
+            ep_rows = rows_to_dicts(conn.execute("SELECT * FROM discovered_endpoints WHERE project_id = ? ORDER BY updated_at DESC, url ASC LIMIT 1000", (project_id,)).fetchall())
+            tool_states = rows_to_dicts(conn.execute("SELECT * FROM tool_states").fetchall())
 
         findings = [f for f in findings if self._matches_module(f, module)]
         scope = self.scope_engine.get_scope(project_id)
@@ -132,9 +261,12 @@ class ReportGenerator:
 
         findings.sort(key=lambda f: SEVERITY_ORDER.get(f["severity"], 0), reverse=True)
         sev_counts = {k: 0 for k in ("critical", "high", "medium", "low", "informational")}
+        tool_finding_counts: Dict[str, int] = {}
         for f in findings:
             sev = f["severity"].lower()
             sev_counts[sev] = sev_counts.get(sev, 0) + 1
+            for t_tok in [x.strip() for x in str(f.get("detection_tool") or "flawhawk").split(",") if x.strip()]:
+                tool_finding_counts[t_tok] = tool_finding_counts.get(t_tok, 0) + 1
 
         clean_findings = []
         for f in findings:
@@ -174,6 +306,123 @@ class ReportGenerator:
                 "assessment_method": self._scrub(f["assessment_method"]),
                 "references": [self._scrub(r) for r in refs],
             })
+
+        # Parse & organize discovered endpoints (separate PathPlunderer/dir discovery + filter noisy archive fuzz URLs)
+        all_endpoints: List[Dict[str, Any]] = []
+        ep_counts_by_source: Dict[str, int] = {}
+        for r in ep_rows:
+            u_clean = self._scrub(r.get("url", ""))
+            src = str(r.get("source") or "unknown")
+            ep_counts_by_source[src] = ep_counts_by_source.get(src, 0) + 1
+            try:
+                params = json.loads(r.get("parameters_json") or "[]")
+            except Exception:
+                params = []
+            try:
+                cats = json.loads(r.get("suspected_categories_json") or "[]")
+            except Exception:
+                cats = []
+            all_endpoints.append({
+                "url": u_clean,
+                "method": str(r.get("method") or "GET"),
+                "source": src,
+                "status_code": r.get("status_code"),
+                "parameters": [self._scrub(p) for p in params],
+                "suspected_categories": [str(c) for c in cats],
+                "sensitive": _is_sensitive_path(u_clean),
+                "noisy": not _is_clean_report_url(u_clean),
+            })
+
+        dir_discovery_results = [
+            e for e in all_endpoints
+            if any(p in e["source"].lower() for p in ("pathplunderer", "gobuster", "feroxbuster"))
+        ]
+        dir_discovery_results.sort(
+            key=lambda e: (
+                0 if e["status_code"] == 200 else (1 if e["status_code"] and 300 <= e["status_code"] < 400 else 2),
+                0 if e["sensitive"] else 1,
+                e["url"].lower(),
+            )
+        )
+        clean_endpoints = [e for e in all_endpoints if not e["noisy"]]
+        clean_endpoints.sort(
+            key=lambda e: (
+                0 if any(p in e["source"].lower() for p in ("pathplunderer", "gobuster", "feroxbuster")) else 1,
+                0 if (e["status_code"] is not None and 200 <= e["status_code"] < 400) else 1,
+                0 if e["parameters"] else 1,
+                0 if e["sensitive"] else 1,
+                e["url"].lower(),
+            )
+        )
+
+        clean_evidence = [
+            {
+                "tool": self._scrub(ev.get("tool", "")),
+                "tool_version": self._scrub(ev.get("tool_version", "")),
+                "artifact_type": self._scrub(ev.get("artifact_type", "")),
+                "target": self._scrub(ev.get("target", "")),
+                "summary": self._scrub(ev.get("summary", "")),
+                "executed_command": self._scrub(ev.get("executed_command", "")),
+                "created_at": str(ev.get("created_at", "")),
+            }
+            for ev in evidence_rows
+        ]
+
+        # Build unified All Tools Results Matrix (collapse versioned source aliases like pathplunderer_v4.3 -> pathplunderer)
+        def _canon_tool(name: str) -> str:
+            low = (name or "unknown").strip().lower()
+            if low.startswith("pathplunderer"):
+                return "pathplunderer"
+            return low
+
+        ts_map = {_canon_tool(str(t["tool_name"])): t for t in tool_states if t.get("tool_name")}
+        ev_by_tool: Dict[str, List[Dict[str, Any]]] = {}
+        for ev in clean_evidence:
+            ev_by_tool.setdefault(_canon_tool(ev["tool"]), []).append(ev)
+        ep_by_canon: Dict[str, int] = {}
+        for src_k, v in ep_counts_by_source.items():
+            ck = _canon_tool(src_k)
+            ep_by_canon[ck] = ep_by_canon.get(ck, 0) + v
+        f_by_canon: Dict[str, int] = {}
+        for tk_raw, v in tool_finding_counts.items():
+            ck = _canon_tool(tk_raw)
+            f_by_canon[ck] = f_by_canon.get(ck, 0) + v
+
+        all_tool_keys = sorted(
+            set(f_by_canon.keys())
+            | set(ev_by_tool.keys())
+            | set(ep_by_canon.keys())
+            | {k for k, v in ts_map.items() if v.get("last_execution")}
+        )
+        tool_results_matrix: List[Dict[str, Any]] = []
+        for tk in all_tool_keys:
+            evs = ev_by_tool.get(tk, [])
+            st = ts_map.get(tk) or ts_map.get(tk.split("_", 1)[0]) or {}
+            fcnt = f_by_canon.get(tk, 0)
+            ecnt = ep_by_canon.get(tk, 0)
+            cmd_txt = evs[0]["executed_command"] if evs else ""
+            ver_txt = evs[0]["tool_version"] if evs else ""
+            summary_txt = evs[0]["summary"] if evs else (
+                f"{fcnt} finding(s)" if fcnt else (f"{ecnt} endpoint(s)" if ecnt else "")
+            )
+            status_val = str(st.get("last_status") or ("completed" if (evs or fcnt or ecnt) else "recorded"))
+            tool_results_matrix.append({
+                "tool": tk,
+                "status": status_val,
+                "version": ver_txt,
+                "findings_count": fcnt,
+                "endpoints_count": ecnt,
+                "artifacts_count": len(evs),
+                "command": cmd_txt,
+                "summary": summary_txt,
+                "last_execution": str(st.get("last_execution") or (evs[0]["created_at"] if evs else "")),
+            })
+        tool_results_matrix.sort(key=lambda x: (-x["findings_count"], -x["endpoints_count"], -x["artifacts_count"], x["tool"]))
+
+        findings_by_tool = [
+            {"tool": k, "count": v}
+            for k, v in sorted(tool_finding_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
 
         clean_tasks = [
             {
@@ -217,6 +466,11 @@ class ReportGenerator:
             "summary": {
                 "total_assets": len(assets),
                 "total_findings": len(clean_findings),
+                "total_endpoints": len(all_endpoints),
+                "clean_endpoints": len(clean_endpoints),
+                "noisy_endpoints_filtered": len(all_endpoints) - len(clean_endpoints),
+                "dir_discovery_count": len(dir_discovery_results),
+                "tools_count": len(tool_results_matrix),
                 "severity_distribution": sev_counts,
                 "runs_count": len(runs),
                 "assessment_dates": [r["started_at"] for r in runs[:10]],
@@ -237,8 +491,13 @@ class ReportGenerator:
                 for a in assets
             ],
             "findings": clean_findings,
+            "findings_by_tool": findings_by_tool,
+            "tool_results_matrix": tool_results_matrix,
+            "dir_discovery_results": dir_discovery_results,
+            "endpoints": clean_endpoints,
+            "endpoint_counts_by_source": ep_counts_by_source,
             "tasks": clean_tasks,
-            "evidence_artifacts": evidence_rows,
+            "evidence_artifacts": clean_evidence,
         }
 
     def generate_html(self, project_id: str, output_path: Optional[Path] = None, run_id: Optional[str] = None, module: Optional[str] = None) -> Path:
@@ -249,8 +508,66 @@ class ReportGenerator:
         out = output_path or (REPORTS_DIR / f"flawhawk_report_{project_id}{mod_sfx}{suffix}.html")
 
         sev = data["summary"]["severity_distribution"]
+        donut_svg = _build_severity_donut_svg(sev)
+        tool_bars_html = _build_tool_bars_html(data["findings_by_tool"])
+
+        sev_legend_html = "".join(
+            f'<div class="legend-item"><span class="dot" style="background:{_SEV_COLORS[k]}"></span>'
+            f'<span class="lbl">{k.title()}</span><strong>{int(sev.get(k, 0))}</strong></div>'
+            for k in ("critical", "high", "medium", "low", "informational")
+        )
+
+        # Tool Execution Matrix rows
+        tools_matrix_rows = ""
+        for tr in data["tool_results_matrix"]:
+            st_cls = "pill-ok" if "comp" in tr["status"].lower() else ("pill-rose" if "fail" in tr["status"].lower() else "pill-cyan")
+            tools_matrix_rows += (
+                f"<tr>"
+                f"<td><span class='tool-chip'>{html.escape(tr['tool'])}</span></td>"
+                f"<td><span class='pill {st_cls}'>{html.escape(tr['status'])}</span></td>"
+                f"<td>{html.escape(tr['version'] or '—')}</td>"
+                f"<td style='text-align:center'><strong>{tr['findings_count']}</strong></td>"
+                f"<td style='text-align:center'><strong>{tr['endpoints_count']}</strong></td>"
+                f"<td style='text-align:center'><strong>{tr['artifacts_count']}</strong></td>"
+                f"<td>{html.escape(tr['summary'] or '—')}</td>"
+                f"<td><code class='cmd-inline'>{html.escape((tr['command'] or '—')[:180])}</code></td>"
+                f"</tr>"
+            )
+
+        # PathPlunderer & Directory Discovery Results rows
+        dir_rows = ""
+        for d in data["dir_discovery_results"]:
+            sens_badge = '<span class="pill pill-amber">Sensitive / Check</span>' if d["sensitive"] else '<span class="pill pill-muted">Directory</span>'
+            safe_href = html.escape(d["url"], quote=True)
+            dir_rows += (
+                f"<tr>"
+                f"<td><a class='url-link' href='{safe_href}' target='_blank' rel='noreferrer'>{html.escape(d['url'])}</a></td>"
+                f"<td>{_status_pill_html(d['status_code'])}</td>"
+                f"<td><span class='tool-chip'>{html.escape(d['source'])}</span></td>"
+                f"<td>{sens_badge}</td>"
+                f"</tr>"
+            )
+
+        # Clean Discovered Endpoints & Suspected Params (top 200)
+        ep_rows_html = ""
+        for ep in data["endpoints"][:200]:
+            cats_html = "".join(f'<span class="cat-pill">{html.escape(c)}</span>' for c in ep["suspected_categories"]) or '<span class="muted">—</span>'
+            params_html = html.escape(", ".join(ep["parameters"])) if ep["parameters"] else '<span class="muted">—</span>'
+            safe_href = html.escape(ep["url"], quote=True)
+            ep_rows_html += (
+                f"<tr>"
+                f"<td><a class='url-link' href='{safe_href}' target='_blank' rel='noreferrer'>{html.escape(ep['url'])}</a></td>"
+                f"<td><span class='method-pill'>{html.escape(ep['method'])}</span></td>"
+                f"<td><span class='tool-chip'>{html.escape(ep['source'])}</span></td>"
+                f"<td>{_status_pill_html(ep['status_code'])}</td>"
+                f"<td class='mono-sm'>{params_html}</td>"
+                f"<td>{cats_html}</td>"
+                f"</tr>"
+            )
+
+        # Detailed Technical Findings
         findings_html = ""
-        for f in data["findings"]:
+        for idx, f in enumerate(data["findings"], 1):
             refs_html = "".join(f"<li>{html.escape(r)}</li>" for r in f["references"])
             img_html = ""
             if f["screenshot_path"] and Path(f["screenshot_path"]).is_file():
@@ -265,112 +582,300 @@ class ReportGenerator:
             <div class="finding-card sev-{html.escape(f['severity'])}">
               <div class="finding-header">
                 <span class="badge badge-{html.escape(f['severity'])}">{html.escape(f['severity'].upper())}</span>
-                <h3>{html.escape(f['title'])}</h3>
+                <h3>#{idx} {html.escape(f['title'])}</h3>
+                <span class="tool-chip ml-auto">{html.escape(f['detection_tool'])}</span>
               </div>
-              <p><strong>Asset:</strong> {html.escape(f['asset'])} | <strong>Endpoint:</strong> {html.escape(f['affected_endpoint'] or 'N/A')} | <strong>Port/Service:</strong> {html.escape(str(f['port'] or '-'))} / {html.escape(f['service'] or '-')}</p>
-              <p><strong>Tool:</strong> {html.escape(f['detection_tool'])} {html.escape(f['tool_version'])} | <strong>Source Class:</strong> {html.escape(f['evidence_source_type'])} | <strong>Confidence:</strong> {html.escape(f['confidence'])} | <strong>Likelihood:</strong> {html.escape(f['likelihood'])} | <strong>CVSS:</strong> {html.escape(cvss_str)} | <strong>Status:</strong> {html.escape(f['verification_status'])}</p>
-              <p><strong>Identifiers:</strong> OWASP={html.escape(f['owasp_category'] or '-')} | CWE={html.escape(f['cwe'] or '-')} | CVE={html.escape(f['cve'] or '-')}</p>
-              <p><strong>Command / Method:</strong> <code>{html.escape(f['assessment_method'] or '-')}</code></p>
-              <p><strong>Summary & Technical Impact:</strong> {html.escape(f['technical_impact'] or f['description'])}</p>
+              <div class="meta-chips">
+                <span>Asset: <strong>{html.escape(f['asset'])}</strong></span>
+                <span>Endpoint: <strong>{html.escape(f['affected_endpoint'] or 'N/A')}</strong></span>
+                <span>Port/Svc: <strong>{html.escape(str(f['port'] or '-'))}/{html.escape(f['service'] or '-')}</strong></span>
+                <span>Confidence: <strong>{html.escape(f['confidence'])}</strong></span>
+                <span>CVSS: <strong>{html.escape(cvss_str)}</strong></span>
+                <span>OWASP: <strong>{html.escape(f['owasp_category'] or '-')}</strong></span>
+                <span>CWE: <strong>{html.escape(f['cwe'] or '-')}</strong></span>
+                <span>CVE: <strong>{html.escape(f['cve'] or '-')}</strong></span>
+              </div>
+              <p><strong>Summary &amp; Impact:</strong> {html.escape(f['technical_impact'] or f['description'])}</p>
+              <p><strong>Command / Method:</strong> <code class="cmd-inline">{html.escape(f['assessment_method'] or '-')}</code></p>
               <pre class="evidence">{html.escape(f['evidence'] or 'No raw evidence recorded.')}</pre>
               {http_ex}
               {repro_html}
               {img_html}
-              <p><strong>Recommended Remediation:</strong> {html.escape(f['recommended_fix'] or 'Review and harden affected configuration.')}</p>
-              {f'<ul>{refs_html}</ul>' if refs_html else ''}
+              <div class="remediation"><strong>Recommended Remediation:</strong> {html.escape(f['recommended_fix'] or 'Review and harden affected configuration.')}</div>
+              {f'<ul class="ref-list">{refs_html}</ul>' if refs_html else ''}
             </div>
             """
 
         assets_rows = "".join(
-            f"<tr><td>{html.escape(a['asset_type'])}</td><td>{html.escape(a['value'])}</td><td>{html.escape(str(a['port'] or '-'))}</td><td>{html.escape(a['service_name'] or '-')}</td><td>{html.escape(a['service_version'] or '-')}</td><td>{html.escape(a['verification_status'])}</td></tr>"
+            f"<tr><td><span class='tool-chip'>{html.escape(a['asset_type'])}</span></td><td class='mono-sm'>{html.escape(a['value'])}</td><td>{html.escape(str(a['port'] or '-'))}</td><td>{html.escape(a['service_name'] or '-')}</td><td>{html.escape(a['service_version'] or '-')}</td><td><span class='pill pill-ok'>{html.escape(a['verification_status'])}</span></td></tr>"
             for a in data["assets"]
         )
+        ev_rows_html = "".join(
+            f"<tr><td><span class='tool-chip'>{html.escape(ev['tool'])}</span></td><td>{html.escape(ev['artifact_type'])}</td><td class='mono-sm'>{html.escape(ev['target'])}</td><td>{html.escape(ev['summary'])}</td><td><code class='cmd-inline'>{html.escape((ev['executed_command'] or '-')[:180])}</code></td></tr>"
+            for ev in data["evidence_artifacts"]
+        )
         tasks_rows = "".join(
-            f"<tr><td>{html.escape(t['id'])}</td><td>{html.escape(t['mode'])}</td><td>{html.escape(t['tool'])}</td><td>{html.escape(t['tool_version'] or '-')}</td><td>{html.escape(t['status'])}</td><td><code>{html.escape(t['executed_command'] or '-')}</code></td></tr>"
+            f"<tr><td class='mono-sm'>{html.escape(t['id'])}</td><td>{html.escape(t['mode'])}</td><td><span class='tool-chip'>{html.escape(t['tool'])}</span></td><td>{html.escape(t['tool_version'] or '-')}</td><td><span class='pill {'pill-ok' if t['status']=='completed' else 'pill-amber'}'>{html.escape(t['status'])}</span></td><td><code class='cmd-inline'>{html.escape((t['executed_command'] or '-')[:180])}</code></td></tr>"
             for t in data["tasks"]
         )
         appendices_html = "".join(
-            f"<div class='appendix-block'><strong>{html.escape(t['id'])} ({html.escape(t['target'])})</strong> [{html.escape(t['started_at'])}]<pre>{html.escape((t['stdout_tail'] or '')[-1500:])}</pre></div>"
+            f"<div class='appendix-block'><div class='appendix-hdr'><strong>{html.escape(t['id'])}</strong> &bull; {html.escape(t['target'])} &bull; <span class='muted'>{html.escape(t['started_at'])}</span></div><pre>{html.escape((t['stdout_tail'] or '')[-1500:])}</pre></div>"
             for t in data["tasks"][:15] if t["stdout_tail"]
+        )
+
+        ep_source_pills = "".join(
+            f'<span class="src-summary-pill">{html.escape(src)}: <strong>{cnt}</strong></span>'
+            for src, cnt in sorted(data["endpoint_counts_by_source"].items(), key=lambda kv: -kv[1])
         )
 
         html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>FlawHawk Security Assessment Report — {html.escape(data['project']['name'])}</title>
 <style>
-  body {{ font-family: 'Segoe UI', system-ui, sans-serif; background: #070c18; color: #e2e8f0; margin: 0; padding: 36px; line-height: 1.55; }}
-  .container {{ max-width: 1100px; margin: 0 auto; background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; padding: 36px; }}
-  h1, h2, h3 {{ color: #f8fafc; }}
-  .subtitle {{ color: #94a3b8; margin-top: -10px; }}
-  .kpi-grid {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin: 20px 0; }}
-  .kpi {{ background: #070c18; border: 1px solid #1e293b; border-radius: 8px; padding: 14px; text-align: center; }}
-  .kpi .num {{ font-size: 24px; font-weight: 700; color: #38bdf8; }}
-  .kpi .lbl {{ font-size: 12px; color: #94a3b8; text-transform: uppercase; }}
-  table {{ width: 100%; border-collapse: collapse; margin: 16px 0 28px; font-size: 13px; }}
-  th, td {{ border: 1px solid #1e293b; padding: 8px 10px; text-align: left; vertical-align: top; }}
-  th {{ background: #070c18; color: #cbd5e1; }}
-  .finding-card {{ background: #070c18; border: 1px solid #1e293b; border-left: 4px solid #64748b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }}
+  :root {{
+    --bg: #050811;
+    --surface: #0b1222;
+    --card: #0f172a;
+    --border: #1e293b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #22d3ee;
+    --violet: #a78bfa;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --orange: #fb923c;
+    --rose: #f43f5e;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; line-height: 1.55; }}
+  .container {{ max-width: 1220px; margin: 0 auto; }}
+  .hero {{ background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 52%, #0c4a6e 100%); border: 1px solid #334155; border-radius: 16px; padding: 32px; margin-bottom: 18px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }}
+  .hero-top {{ display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }}
+  .hero h1 {{ margin: 0; font-size: 28px; color: #f8fafc; letter-spacing: -0.02em; }}
+  .hero-sub {{ color: #cbd5e1; margin: 8px 0 14px; font-size: 13px; }}
+  .hero-chips {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+  .hero-chip {{ background: rgba(15,23,42,0.68); border: 1px solid rgba(56,189,248,0.35); color: #e0f2fe; font-size: 11px; padding: 4px 10px; border-radius: 999px; }}
+  .nav-pills {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 22px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }}
+  .nav-pills a {{ color: #7dd3fc; text-decoration: none; font-size: 12px; font-weight: 600; padding: 5px 11px; border-radius: 999px; background: rgba(14,165,233,0.10); border: 1px solid rgba(56,189,248,0.25); }}
+  .nav-pills a:hover {{ background: rgba(14,165,233,0.22); }}
+  section {{ background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 24px 26px; margin-bottom: 20px; }}
+  h2 {{ margin: 0 0 14px; font-size: 19px; color: #f8fafc; padding-bottom: 8px; border-bottom: 2px solid #1e293b; display: flex; align-items: center; gap: 8px; }}
+  .sec-num {{ display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 6px; font-size: 12px; font-weight: 800; background: linear-gradient(135deg,#06b6d4,#6366f1); color: #fff; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 10px; margin: 16px 0 20px; }}
+  .kpi {{ background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--cyan); border-radius: 10px; padding: 14px 10px; text-align: center; }}
+  .kpi.k-crit {{ border-top-color: #ef4444; }}
+  .kpi.k-high {{ border-top-color: #f97316; }}
+  .kpi.k-med {{ border-top-color: #eab308; }}
+  .kpi.k-low {{ border-top-color: #38bdf8; }}
+  .kpi.k-info {{ border-top-color: #94a3b8; }}
+  .kpi.k-path {{ border-top-color: #34d399; }}
+  .kpi.k-ep {{ border-top-color: #a78bfa; }}
+  .kpi .num {{ font-size: 26px; font-weight: 800; color: #f8fafc; }}
+  .kpi .lbl {{ font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; margin-top: 2px; }}
+  .charts-grid {{ display: grid; grid-template-columns: 320px 1fr; gap: 16px; margin-top: 10px; }}
+  .chart-card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }}
+  .chart-card h3 {{ margin: 0 0 12px; font-size: 13px; color: #cbd5e1; text-transform: uppercase; letter-spacing: 0.06em; }}
+  .donut-wrap {{ display: flex; align-items: center; gap: 16px; }}
+  .legend-item {{ display: flex; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 6px; }}
+  .legend-item .lbl {{ color: #cbd5e1; min-width: 82px; }}
+  .dot {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
+  .bar-row {{ display: grid; grid-template-columns: 170px 1fr 34px; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; }}
+  .bar-label {{ color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: ui-monospace, monospace; font-size: 11px; }}
+  .bar-track {{ height: 12px; background: #1e293b; border-radius: 999px; overflow: hidden; }}
+  .bar-fill {{ height: 100%; border-radius: 999px; }}
+  .bar-val {{ text-align: right; font-weight: 700; color: #f8fafc; }}
+  table {{ width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12px; }}
+  th, td {{ border: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }}
+  th {{ background: #111c34; color: #93c5fd; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }}
+  tbody tr:nth-child(even) {{ background: rgba(15,23,42,0.55); }}
+  .table-wrap {{ overflow-x: auto; }}
+  .tool-chip {{ display: inline-block; padding: 2px 7px; border-radius: 5px; font-family: ui-monospace, monospace; font-size: 11px; background: rgba(139,92,246,0.18); border: 1px solid rgba(167,139,250,0.4); color: #ddd6fe; }}
+  .pill {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }}
+  .pill-ok {{ background: rgba(16,185,129,0.2); border: 1px solid rgba(52,211,153,0.45); color: #6ee7b7; }}
+  .pill-cyan {{ background: rgba(6,182,212,0.2); border: 1px solid rgba(34,211,238,0.45); color: #67e8f9; }}
+  .pill-amber {{ background: rgba(245,158,11,0.2); border: 1px solid rgba(251,191,36,0.45); color: #fde68a; }}
+  .pill-rose {{ background: rgba(244,63,94,0.2); border: 1px solid rgba(251,113,133,0.45); color: #fda4af; }}
+  .pill-muted {{ background: #1e293b; color: #94a3b8; }}
+  .method-pill {{ font-family: ui-monospace, monospace; font-size: 10px; padding: 2px 6px; border-radius: 4px; background: rgba(34,211,238,0.15); color: #67e8f9; font-weight: 700; }}
+  .cat-pill {{ display: inline-block; margin: 1px 3px 1px 0; padding: 2px 6px; border-radius: 4px; font-size: 10px; background: rgba(251,191,36,0.16); border: 1px solid rgba(251,191,36,0.4); color: #fde68a; }}
+  .src-summary-pill {{ display: inline-block; margin: 2px 6px 2px 0; padding: 3px 9px; border-radius: 999px; font-size: 11px; background: #0f172a; border: 1px solid #334155; color: #cbd5e1; }}
+  .url-link {{ color: #7dd3fc; font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all; text-decoration: none; }}
+  .url-link:hover {{ text-decoration: underline; }}
+  .mono-sm {{ font-family: ui-monospace, monospace; font-size: 11px; word-break: break-word; }}
+  .cmd-inline {{ font-family: ui-monospace, monospace; font-size: 10.5px; color: #cbd5e1; background: #04070f; padding: 2px 5px; border-radius: 4px; word-break: break-word; }}
+  .muted {{ color: var(--muted); font-size: 12px; }}
+  .ml-auto {{ margin-left: auto; }}
+  .highlight-box {{ background: linear-gradient(135deg, rgba(16,185,129,0.10), rgba(6,182,212,0.08)); border: 1px solid rgba(52,211,153,0.35); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; font-size: 12px; color: #d1fae5; }}
+  .finding-card {{ background: var(--card); border: 1px solid var(--border); border-left: 5px solid #64748b; border-radius: 10px; padding: 16px 18px; margin-bottom: 14px; break-inside: avoid; }}
   .sev-critical {{ border-left-color: #ef4444; }}
   .sev-high {{ border-left-color: #f97316; }}
   .sev-medium {{ border-left-color: #eab308; }}
   .sev-low {{ border-left-color: #38bdf8; }}
   .sev-informational {{ border-left-color: #64748b; }}
-  .finding-header {{ display: flex; align-items: center; gap: 10px; }}
-  .badge {{ padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; }}
-  .badge-critical {{ background: #7f1d1d; color: #fecaca; }}
-  .badge-high {{ background: #7c2d12; color: #fed7aa; }}
-  .badge-medium {{ background: #713f12; color: #fef08a; }}
-  .badge-low {{ background: #1e3a8a; color: #bfdbfe; }}
+  .finding-header {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }}
+  .finding-header h3 {{ margin: 0; font-size: 15px; color: #f8fafc; }}
+  .badge {{ padding: 3px 9px; border-radius: 5px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.04em; }}
+  .badge-critical {{ background: #991b1b; color: #fee2e2; }}
+  .badge-high {{ background: #9a3412; color: #ffedd5; }}
+  .badge-medium {{ background: #854d0e; color: #fef9c3; }}
+  .badge-low {{ background: #075985; color: #e0f2fe; }}
   .badge-informational {{ background: #334155; color: #e2e8f0; }}
-  pre {{ background: #04070f; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; color: #cbd5e1; white-space: pre-wrap; }}
-  .screenshot img {{ max-width: 100%; border-radius: 6px; margin: 8px 0; border: 1px solid #1e293b; }}
-  .appendix-block {{ margin-bottom: 16px; }}
+  .meta-chips {{ display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 11px; color: #cbd5e1; background: #070d1b; border: 1px solid #1e293b; border-radius: 7px; padding: 7px 10px; margin-bottom: 8px; }}
+  pre {{ background: #04070f; border: 1px solid #1e293b; padding: 10px; border-radius: 7px; overflow-x: auto; font-size: 11.5px; color: #e2e8f0; white-space: pre-wrap; word-break: break-word; }}
+  .remediation {{ background: rgba(16,185,129,0.08); border-left: 3px solid #10b981; border-radius: 6px; padding: 8px 12px; font-size: 12.5px; color: #d1fae5; }}
+  .ref-list {{ font-size: 11.5px; color: #93c5fd; margin: 8px 0 0; padding-left: 18px; }}
+  .screenshot img {{ max-width: 100%; border-radius: 8px; margin: 8px 0; border: 1px solid #334155; }}
+  .appendix-block {{ margin-bottom: 12px; }}
+  .appendix-hdr {{ font-size: 12px; color: #7dd3fc; margin-bottom: 4px; }}
+  @media (max-width: 820px) {{ .charts-grid {{ grid-template-columns: 1fr; }} }}
+  @media print {{
+    body {{ background: #fff; color: #0f172a; padding: 0; }}
+    .hero {{ background: #0f172a !important; color: #fff !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+    section, .finding-card, .chart-card, .kpi {{ background: #fff !important; color: #0f172a !important; border-color: #cbd5e1 !important; }}
+    .nav-pills {{ display: none; }}
+    pre, .cmd-inline {{ background: #f1f5f9 !important; color: #0f172a !important; border-color: #cbd5e1 !important; }}
+    .url-link {{ color: #0369a1 !important; }}
+    * {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  }}
 </style>
 </head>
 <body>
 <div class="container">
-  <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px">
-    <img width="44" height="44" src="data:image/png;base64,{FLAWHAWK_LOGO_B64}" alt="FlawHawk" aria-label="FlawHawk" style="border-radius:10px;display:block"/>
-    <h1 style="margin:0">{html.escape(APP_NAME)} Security Assessment Report</h1>
-  </div>
-  <p class="subtitle">{html.escape(APP_SUBTITLE)} &bull; {html.escape(APP_TAGLINE)} &bull; {html.escape(data['organization'])} &bull; Scope Filter: {html.escape(data['run_filter'])} &bull; Generated {html.escape(data['generated_at'])}</p>
-
-  <h2>1. Executive Summary & Scope</h2>
-  <p><strong>Project:</strong> {html.escape(data['project']['name'])}<br/>
-  <strong>Description:</strong> {html.escape(data['project']['description'] or 'Authorized VAPT & attack surface assessment.')}<br/>
-  <strong>Authorized IPs:</strong> {html.escape(', '.join(data['scope']['authorized_ips']) or 'None')} | <strong>CIDRs:</strong> {html.escape(', '.join(data['scope']['authorized_cidrs']) or 'None')} | <strong>Domains:</strong> {html.escape(', '.join(data['scope']['authorized_domains']) or 'None')}<br/>
-  <strong>Exclusions:</strong> {html.escape(', '.join(data['scope']['excluded_ips'] + data['scope']['excluded_domains']) or 'None')}<br/>
-  <strong>Rate Controls:</strong> {data['scope']['rate_limit_rps']} req/s (max concurrent targets: {data['scope']['max_concurrent_targets']})</p>
-
-  <div class="kpi-grid">
-    <div class="kpi"><div class="num">{data['summary']['total_assets']}</div><div class="lbl">Assets</div></div>
-    <div class="kpi"><div class="num">{data['summary']['total_findings']}</div><div class="lbl">Findings</div></div>
-    <div class="kpi"><div class="num">{sev['critical']}</div><div class="lbl">Critical</div></div>
-    <div class="kpi"><div class="num">{sev['high']}</div><div class="lbl">High</div></div>
-    <div class="kpi"><div class="num">{sev['medium']}</div><div class="lbl">Medium</div></div>
-    <div class="kpi"><div class="num">{sev['low'] + sev['informational']}</div><div class="lbl">Low / Info</div></div>
+  <div class="hero">
+    <div class="hero-top">
+      <img width="50" height="50" src="data:image/png;base64,{FLAWHAWK_LOGO_B64}" alt="FlawHawk" style="border-radius:12px;display:block;border:1px solid rgba(255,255,255,0.2)"/>
+      <div>
+        <h1>{html.escape(APP_NAME)} Security Assessment Report</h1>
+        <div class="hero-sub">{html.escape(APP_SUBTITLE)} &bull; {html.escape(APP_TAGLINE)} &bull; {html.escape(data['organization'])}</div>
+      </div>
+    </div>
+    <div class="hero-chips">
+      <span class="hero-chip">Project: {html.escape(data['project']['name'])}</span>
+      <span class="hero-chip">Module: {html.escape(data['module_filter'].upper())}</span>
+      <span class="hero-chip">Run Filter: {html.escape(data['run_filter'])}</span>
+      <span class="hero-chip">Generated: {html.escape(data['generated_at'])}</span>
+      <span class="hero-chip">{html.escape(data['generator'])}</span>
+    </div>
   </div>
 
-  <h2>2. Detailed Technical Findings</h2>
-  {findings_html or '<p>No security findings recorded for this selection.</p>'}
+  <nav class="nav-pills">
+    <a href="#exec">1. Executive Summary</a>
+    <a href="#tools">2. All Tools Results ({data['summary']['tools_count']})</a>
+    <a href="#pathplunderer">3. PathPlunderer &amp; Dir Discovery ({data['summary']['dir_discovery_count']})</a>
+    <a href="#endpoints">4. Endpoints &amp; Params ({data['summary']['clean_endpoints']})</a>
+    <a href="#findings">5. Findings ({data['summary']['total_findings']})</a>
+    <a href="#assets">6. Assets &amp; Ports ({data['summary']['total_assets']})</a>
+    <a href="#evidence">7. Evidence Artifacts ({len(data['evidence_artifacts'])})</a>
+    <a href="#appendix">8. Appendix</a>
+  </nav>
 
-  <h2>3. Assets Assessed</h2>
-  <table>
-    <thead><tr><th>Type</th><th>Asset</th><th>Port</th><th>Service</th><th>Version</th><th>Scope Status</th></tr></thead>
-    <tbody>{assets_rows or '<tr><td colspan="6">No assets recorded.</td></tr>'}</tbody>
-  </table>
+  <section id="exec">
+    <h2><span class="sec-num">1</span> Executive Summary &amp; Authorized Scope</h2>
+    <p><strong>Description:</strong> {html.escape(data['project']['description'] or 'Authorized VAPT & attack surface assessment.')}<br/>
+    <strong>Authorized IPs:</strong> {html.escape(', '.join(data['scope']['authorized_ips']) or 'None')} | <strong>CIDRs:</strong> {html.escape(', '.join(data['scope']['authorized_cidrs']) or 'None')} | <strong>Domains:</strong> {html.escape(', '.join(data['scope']['authorized_domains']) or 'None')}<br/>
+    <strong>Exclusions:</strong> {html.escape(', '.join(data['scope']['excluded_ips'] + data['scope']['excluded_domains']) or 'None')} | <strong>Rate Policy:</strong> {data['scope']['rate_limit_rps']} req/s (max concurrent targets: {data['scope']['max_concurrent_targets']})</p>
 
-  <h2>4. Methodology, Tools Used & Limitations</h2>
-  <p>Assessments followed FlawHawk deterministic scope validation, conservative rate limits, non-destructive service posture checks, and rule-based severity evaluation. Automated password brute-forcing and exploitation payloads are excluded by policy; secrets are redacted prior to export.</p>
-  <table>
-    <thead><tr><th>Task ID</th><th>Mode</th><th>Tool</th><th>Version</th><th>Status</th><th>Command Executed</th></tr></thead>
-    <tbody>{tasks_rows or '<tr><td colspan="6">No tasks executed yet.</td></tr>'}</tbody>
-  </table>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="num">{data['summary']['total_assets']}</div><div class="lbl">Assets</div></div>
+      <div class="kpi"><div class="num">{data['summary']['total_findings']}</div><div class="lbl">Findings</div></div>
+      <div class="kpi k-crit"><div class="num">{sev['critical']}</div><div class="lbl">Critical</div></div>
+      <div class="kpi k-high"><div class="num">{sev['high']}</div><div class="lbl">High</div></div>
+      <div class="kpi k-med"><div class="num">{sev['medium']}</div><div class="lbl">Medium</div></div>
+      <div class="kpi k-low"><div class="num">{sev['low']}</div><div class="lbl">Low</div></div>
+      <div class="kpi k-info"><div class="num">{sev['informational']}</div><div class="lbl">Info</div></div>
+      <div class="kpi k-path"><div class="num">{data['summary']['dir_discovery_count']}</div><div class="lbl">PathPlunderer</div></div>
+      <div class="kpi k-ep"><div class="num">{data['summary']['clean_endpoints']}</div><div class="lbl">Clean URLs</div></div>
+      <div class="kpi"><div class="num">{data['summary']['tools_count']}</div><div class="lbl">Tools Run</div></div>
+    </div>
 
-  <h2>5. Appendix — Raw Output Excerpts</h2>
-  {appendices_html or '<p>No raw scan excerpts recorded.</p>'}
+    <div class="charts-grid">
+      <div class="chart-card">
+        <h3>Severity Distribution</h3>
+        <div class="donut-wrap">{donut_svg}<div>{sev_legend_html}</div></div>
+      </div>
+      <div class="chart-card">
+        <h3>Findings by Detection Tool</h3>
+        {tool_bars_html}
+      </div>
+    </div>
+  </section>
+
+  <section id="tools">
+    <h2><span class="sec-num">2</span> All Tools Results &amp; Execution Matrix</h2>
+    <p class="muted">Consolidated status, counts, and command summaries across every tool that executed or produced findings, endpoints, or artifacts for this project.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Tool</th><th>Status</th><th>Version</th><th>Findings</th><th>Endpoints</th><th>Artifacts</th><th>Summary</th><th>Command</th></tr></thead>
+        <tbody>{tools_matrix_rows or '<tr><td colspan="8">No tool results recorded yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="pathplunderer">
+    <h2><span class="sec-num">3</span> PathPlunderer &amp; Directory Discovery Results</h2>
+    <div class="highlight-box">
+      <strong>Manual Verification View:</strong> All directories and files discovered by <strong>PathPlunderer</strong> (and Gobuster/Feroxbuster fallbacks) are listed below with live HTTP status codes and clickable links.
+      Paths marked <em>Sensitive / Check</em> should be verified manually for exposure, directory listing, or legacy extensions.
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Discovered Path URL</th><th>HTTP Status</th><th>Tool / Source</th><th>Classification</th></tr></thead>
+        <tbody>{dir_rows or '<tr><td colspan="4">No PathPlunderer or directory discovery paths recorded yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="endpoints">
+    <h2><span class="sec-num">4</span> Discovered Endpoints &amp; Suspected Parameters</h2>
+    <p class="muted">Showing up to 200 clean, deduplicated endpoints ({data['summary']['noisy_endpoints_filtered']} noisy/oversized archive fuzz strings filtered out). Working 2xx/3xx and parameterized endpoints appear first.</p>
+    <div style="margin-bottom:10px">{ep_source_pills}</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Endpoint URL</th><th>Method</th><th>Source</th><th>Status</th><th>Parameters</th><th>Suspected Review Categories</th></tr></thead>
+        <tbody>{ep_rows_html or '<tr><td colspan="6">No endpoints recorded yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="findings">
+    <h2><span class="sec-num">5</span> Detailed Technical Findings</h2>
+    {findings_html or '<p class="muted">No security findings recorded for this selection.</p>'}
+  </section>
+
+  <section id="assets">
+    <h2><span class="sec-num">6</span> Assets, Open Ports &amp; Services</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Type</th><th>Asset</th><th>Port</th><th>Service</th><th>Version</th><th>Scope Status</th></tr></thead>
+        <tbody>{assets_rows or '<tr><td colspan="6">No assets recorded.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="evidence">
+    <h2><span class="sec-num">7</span> Evidence Artifacts (All Tools)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Tool</th><th>Artifact Type</th><th>Target</th><th>Summary</th><th>Command Executed</th></tr></thead>
+        <tbody>{ev_rows_html or '<tr><td colspan="5">No evidence artifacts recorded yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="appendix">
+    <h2><span class="sec-num">8</span> Methodology, Tasks &amp; Raw Output Appendix</h2>
+    <p class="muted">Assessments followed FlawHawk deterministic scope validation, non-destructive service posture checks, and rule-based severity evaluation. Automated password brute-forcing and raw exploitation payloads are excluded by policy; secrets are redacted prior to export.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Task ID</th><th>Mode</th><th>Tool</th><th>Version</th><th>Status</th><th>Command Executed</th></tr></thead>
+        <tbody>{tasks_rows or '<tr><td colspan="6">No tasks executed yet.</td></tr>'}</tbody>
+      </table>
+    </div>
+    {appendices_html or '<p class="muted">No raw scan excerpts recorded.</p>'}
+  </section>
 </div>
 </body>
 </html>"""
@@ -385,76 +890,128 @@ class ReportGenerator:
         out = output_path or (REPORTS_DIR / f"flawhawk_report_{project_id}{mod_sfx}{suffix}.docx")
 
         doc = Document()
-        doc.add_heading(f"{APP_NAME} Security Assessment Report ({data['module_filter'].upper()})", level=0)
-        p_sub = doc.add_paragraph(f"{APP_TAGLINE} | {data['organization']} | Generated: {data['generated_at']}")
-        p_sub.runs[0].font.color.rgb = RGBColor(100, 116, 139)
+        title_p = doc.add_heading(f"{APP_NAME} Security Assessment Report ({data['module_filter'].upper()})", level=0)
+        for r in title_p.runs:
+            r.font.color.rgb = RGBColor(14, 116, 144)
+        p_sub = doc.add_paragraph(f"{APP_TAGLINE} | {data['organization']} | Project: {data['project']['name']} | Generated: {data['generated_at']}")
+        p_sub.runs[0].font.color.rgb = RGBColor(71, 85, 105)
 
         doc.add_heading("1. Executive Summary & Scope", level=1)
-        doc.add_paragraph(f"Project: {data['project']['name']} (Module: {data['module_filter']} | Filter: {data['run_filter']})")
-        doc.add_paragraph(f"Description: {data['project']['description'] or 'Authorized security assessment.'}")
         sev = data["summary"]["severity_distribution"]
-        doc.add_paragraph(
-            f"Assets: {data['summary']['total_assets']} | Findings: {data['summary']['total_findings']} "
-            f"(Critical: {sev['critical']}, High: {sev['high']}, Medium: {sev['medium']}, Low: {sev['low']}, Info: {sev['informational']})"
-        )
+        kpi_tbl = doc.add_table(rows=2, cols=7)
+        _docx_set_table_borders(kpi_tbl, "94A3B8")
+        labels = ["Assets", "Findings", "Critical", "High", "Medium", "Low / Info", "PathPlunderer"]
+        vals = [
+            data["summary"]["total_assets"], data["summary"]["total_findings"],
+            sev["critical"], sev["high"], sev["medium"],
+            sev["low"] + sev["informational"], data["summary"]["dir_discovery_count"],
+        ]
+        bg_hdrs = ["0F172A", "0E7490", "B91C1C", "C2410C", "A16207", "0369A1", "047857"]
+        for i, (lbl, val, bg) in enumerate(zip(labels, vals, bg_hdrs)):
+            c_top, c_bot = kpi_tbl.rows[0].cells[i], kpi_tbl.rows[1].cells[i]
+            _docx_shade_cell(c_top, bg)
+            p1 = c_top.paragraphs[0]
+            r1 = p1.add_run(lbl)
+            r1.font.bold = True
+            r1.font.size = Pt(8.5)
+            r1.font.color.rgb = RGBColor(255, 255, 255)
+            p2 = c_bot.paragraphs[0]
+            r2 = p2.add_run(str(val))
+            r2.font.bold = True
+            r2.font.size = Pt(12)
         doc.add_paragraph(
             f"Scope IPs: {', '.join(data['scope']['authorized_ips']) or 'None'} | "
             f"CIDRs: {', '.join(data['scope']['authorized_cidrs']) or 'None'} | "
             f"Domains: {', '.join(data['scope']['authorized_domains']) or 'None'}"
         )
 
-        doc.add_heading("2. Detailed Technical Findings", level=1)
+        doc.add_heading("2. All Tools Results Summary", level=1)
+        ttbl = doc.add_table(rows=1, cols=6)
+        _docx_set_table_borders(ttbl)
+        for i, h in enumerate(["Tool", "Status", "Findings", "Endpoints", "Artifacts", "Summary"]):
+            c = ttbl.rows[0].cells[i]
+            _docx_shade_cell(c, "1E293B")
+            r = c.paragraphs[0].add_run(h)
+            r.font.bold = True
+            r.font.color.rgb = RGBColor(255, 255, 255)
+        for tr in data["tool_results_matrix"]:
+            rc = ttbl.add_row().cells
+            rc[0].text, rc[1].text = tr["tool"], tr["status"]
+            rc[2].text, rc[3].text, rc[4].text = str(tr["findings_count"]), str(tr["endpoints_count"]), str(tr["artifacts_count"])
+            rc[5].text = (tr["summary"] or "-")[:120]
+
+        doc.add_heading("3. PathPlunderer & Directory Discovery Results", level=1)
+        dtbl = doc.add_table(rows=1, cols=4)
+        _docx_set_table_borders(dtbl)
+        for i, h in enumerate(["Discovered Path URL", "HTTP Status", "Tool / Source", "Classification"]):
+            c = dtbl.rows[0].cells[i]
+            _docx_shade_cell(c, "047857")
+            r = c.paragraphs[0].add_run(h)
+            r.font.bold = True
+            r.font.color.rgb = RGBColor(255, 255, 255)
+        if not data["dir_discovery_results"]:
+            rc = dtbl.add_row().cells
+            rc[0].text = "No PathPlunderer results recorded."
+        for d in data["dir_discovery_results"]:
+            rc = dtbl.add_row().cells
+            rc[0].text = d["url"]
+            rc[1].text = str(d["status_code"] if d["status_code"] is not None else "-")
+            rc[2].text = d["source"]
+            rc[3].text = "Sensitive / Check" if d["sensitive"] else "Directory"
+
+        doc.add_heading("4. Top Discovered Endpoints & Suspected Parameters", level=1)
+        etbl = doc.add_table(rows=1, cols=4)
+        _docx_set_table_borders(etbl)
+        for i, h in enumerate(["URL", "Source", "Status", "Params / Categories"]):
+            c = etbl.rows[0].cells[i]
+            _docx_shade_cell(c, "4338CA")
+            r = c.paragraphs[0].add_run(h)
+            r.font.bold = True
+            r.font.color.rgb = RGBColor(255, 255, 255)
+        for ep in data["endpoints"][:100]:
+            rc = etbl.add_row().cells
+            rc[0].text = ep["url"][:140]
+            rc[1].text = ep["source"]
+            rc[2].text = str(ep["status_code"] if ep["status_code"] is not None else "-")
+            rc[3].text = (", ".join(ep["parameters"]) + " " + " ".join(f"[{x}]" for x in ep["suspected_categories"])).strip() or "-"
+
+        doc.add_heading("5. Detailed Technical Findings", level=1)
         if not data["findings"]:
             doc.add_paragraph("No security findings recorded.")
         for idx, f in enumerate(data["findings"], 1):
-            doc.add_heading(f"{idx}. [{f['severity'].upper()}] {f['title']}", level=2)
+            fh = doc.add_heading(f"{idx}. [{f['severity'].upper()}] {f['title']}", level=2)
+            sev_hex = _SEV_COLORS.get(f["severity"], "#334155").lstrip("#")
+            for r in fh.runs:
+                r.font.color.rgb = RGBColor(int(sev_hex[0:2], 16), int(sev_hex[2:4], 16), int(sev_hex[4:6], 16))
             cvss_str = str(f["cvss"]) if f.get("cvss") is not None else "N/A"
             doc.add_paragraph(
                 f"Asset: {f['asset']} | Endpoint: {f['affected_endpoint'] or 'N/A'} | "
                 f"Port/Service: {f['port'] or '-'} / {f['service'] or '-'} | Tool: {f['detection_tool']} {f['tool_version']} | "
-                f"Source Class: {f['evidence_source_type']} | Confidence: {f['confidence']} | Likelihood: {f['likelihood']} | CVSS: {cvss_str} | "
-                f"OWASP: {f['owasp_category'] or '-'} | CWE: {f['cwe'] or '-'} | CVE: {f['cve'] or '-'}"
+                f"Confidence: {f['confidence']} | CVSS: {cvss_str} | CWE: {f['cwe'] or '-'} | CVE: {f['cve'] or '-'}"
             )
-            doc.add_paragraph(f"Command/Method: {f['assessment_method'] or '-'}")
             doc.add_paragraph(f"Summary & Impact: {f['technical_impact'] or f['description']}")
             doc.add_paragraph(f"Evidence: {f['evidence'] or 'N/A'}")
-            if f["http_request_excerpt"] or f["http_response_excerpt"]:
-                doc.add_paragraph(f"HTTP Request/Response Excerpt:\n{f['http_request_excerpt']}\n{f['http_response_excerpt']}")
-            if f.get("reproduction_summary"):
-                doc.add_paragraph(f"Safe Reproduction Summary: {f['reproduction_summary']}")
             if f["screenshot_path"] and Path(f["screenshot_path"]).is_file():
                 doc.add_picture(f["screenshot_path"], width=Inches(5.5))
             doc.add_paragraph(f"Recommended Remediation: {f['recommended_fix'] or 'Review configuration.'}")
-            if f["references"]:
-                doc.add_paragraph("References: " + ", ".join(f["references"][:5]))
 
-        doc.add_heading("3. Assets Assessed", level=1)
-        table = doc.add_table(rows=1, cols=5)
-        table.style = "Table Grid"
-        hdr = table.rows[0].cells
-        hdr[0].text, hdr[1].text, hdr[2].text, hdr[3].text, hdr[4].text = "Type", "Asset", "Port", "Service", "Status"
+        doc.add_heading("6. Assets & Evidence Artifacts", level=1)
+        atbl = doc.add_table(rows=1, cols=5)
+        _docx_set_table_borders(atbl)
+        for i, h in enumerate(["Type", "Asset", "Port", "Service", "Status"]):
+            c = atbl.rows[0].cells[i]
+            _docx_shade_cell(c, "0F172A")
+            r = c.paragraphs[0].add_run(h)
+            r.font.bold = True
+            r.font.color.rgb = RGBColor(255, 255, 255)
         for a in data["assets"]:
-            row_cells = table.add_row().cells
-            row_cells[0].text = str(a["asset_type"])
-            row_cells[1].text = str(a["value"])
-            row_cells[2].text = str(a["port"] or "-")
-            row_cells[3].text = f"{a['service_name']} {a['service_version']}".strip() or "-"
-            row_cells[4].text = str(a["verification_status"])
+            rc = atbl.add_row().cells
+            rc[0].text, rc[1].text, rc[2].text = str(a["asset_type"]), str(a["value"]), str(a["port"] or "-")
+            rc[3].text = f"{a['service_name']} {a['service_version']}".strip() or "-"
+            rc[4].text = str(a["verification_status"])
 
-        doc.add_heading("4. Methodology & Limitations", level=1)
-        doc.add_paragraph(
-            f"Rate Limit: {data['scope']['rate_limit_rps']} req/s | Max Concurrent Targets: {data['scope']['max_concurrent_targets']} | "
-            "Conservative non-destructive profiles enforced. Secrets automatically redacted."
-        )
-        for t in data["tasks"]:
-            doc.add_paragraph(f"• {t['id']} [{t['mode']}] {t['tool']} ({t['status']}): {t['executed_command'] or 'internal'}", style="List Bullet")
-
-        doc.add_heading("5. Appendix", level=1)
-        for t in data["tasks"][:10]:
-            if t["stdout_tail"]:
-                p = doc.add_paragraph(f"Task {t['id']} ({t['target']}):\n{t['stdout_tail'][-800:]}")
-                for r in p.runs:
-                    r.font.size = Pt(8)
+        for ev in data["evidence_artifacts"][:30]:
+            doc.add_paragraph(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}", style="List Bullet")
 
         doc.save(str(out))
         return out
@@ -466,93 +1023,124 @@ class ReportGenerator:
         suffix = f"_{run_id}" if run_id else ""
         out = output_path or (REPORTS_DIR / f"flawhawk_report_{project_id}{mod_sfx}{suffix}.pdf")
 
-        doc = SimpleDocTemplate(str(out), pagesize=LETTER, title=f"FlawHawk Report - {data['project']['name']}")
+        doc = SimpleDocTemplate(str(out), pagesize=LETTER, title=f"FlawHawk Report - {data['project']['name']}", topMargin=36, bottomMargin=36, leftMargin=36, rightMargin=36)
         styles = getSampleStyleSheet()
-        h1 = styles["Heading1"]
-        h2 = styles["Heading2"]
-        body = styles["BodyText"]
-        mono = ParagraphStyle("MonoSmall", parent=styles["Code"], fontSize=7.5, leading=9.5)
-
-        story: List[Any] = [
-            Paragraph(f"{html.escape(APP_NAME)} Security Assessment Report ({html.escape(data['module_filter'].upper())})", styles["Title"]),
-            Paragraph(html.escape(f"{APP_TAGLINE} | {data['organization']} | Generated {data['generated_at']}"), body),
-            Spacer(1, 12),
-            Paragraph("1. Executive Summary & Scope", h1),
-            Paragraph(html.escape(f"Project: {data['project']['name']} ({data['module_filter']} | {data['run_filter']})"), body),
-            Paragraph(html.escape(f"Description: {data['project']['description'] or 'Authorized assessment.'}"), body),
-        ]
+        title_s = ParagraphStyle("FHTitle", parent=styles["Title"], textColor=colors.HexColor("#0e7490"), fontSize=18, spaceAfter=4)
+        h1 = ParagraphStyle("FHH1", parent=styles["Heading1"], textColor=colors.HexColor("#0f172a"), fontSize=13, spaceBefore=12, spaceAfter=6)
+        h2 = ParagraphStyle("FHH2", parent=styles["Heading2"], textColor=colors.HexColor("#1e293b"), fontSize=10.5, spaceBefore=8, spaceAfter=3)
+        body = ParagraphStyle("FHBody", parent=styles["BodyText"], fontSize=8.5, leading=11.5)
+        mono = ParagraphStyle("MonoSmall", parent=styles["Code"], fontSize=7, leading=9, backColor=colors.HexColor("#f1f5f9"))
 
         sev = data["summary"]["severity_distribution"]
-        story.append(
-            Paragraph(
-                html.escape(
-                    f"Assets: {data['summary']['total_assets']} | Findings: {data['summary']['total_findings']} "
-                    f"(Critical: {sev['critical']}, High: {sev['high']}, Medium: {sev['medium']}, Low: {sev['low']}, Info: {sev['informational']})"
-                ),
-                body,
-            )
+        story: List[Any] = [
+            Paragraph(f"{html.escape(APP_NAME)} Security Assessment Report ({html.escape(data['module_filter'].upper())})", title_s),
+            Paragraph(html.escape(f"{APP_TAGLINE} | {data['organization']} | Project: {data['project']['name']} | Generated {data['generated_at']}"), body),
+            Spacer(1, 8),
+        ]
+
+        kpi_tbl = Table(
+            [
+                ["Assets", "Findings", "Critical", "High", "Medium", "Low/Info", "PathPlunderer", "Clean URLs"],
+                [
+                    str(data["summary"]["total_assets"]), str(data["summary"]["total_findings"]),
+                    str(sev["critical"]), str(sev["high"]), str(sev["medium"]),
+                    str(sev["low"] + sev["informational"]), str(data["summary"]["dir_discovery_count"]),
+                    str(data["summary"]["clean_endpoints"]),
+                ],
+            ],
+            colWidths=[67] * 8,
         )
+        kpi_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#0f172a")),
+            ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#0e7490")),
+            ("BACKGROUND", (2, 0), (2, 0), colors.HexColor("#b91c1c")),
+            ("BACKGROUND", (3, 0), (3, 0), colors.HexColor("#c2410c")),
+            ("BACKGROUND", (4, 0), (4, 0), colors.HexColor("#a16207")),
+            ("BACKGROUND", (5, 0), (5, 0), colors.HexColor("#0369a1")),
+            ("BACKGROUND", (6, 0), (6, 0), colors.HexColor("#047857")),
+            ("BACKGROUND", (7, 0), (7, 0), colors.HexColor("#4338ca")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+            ("FONTSIZE", (0, 0), (-1, 0), 7.5),
+            ("FONTSIZE", (0, 1), (-1, 1), 11),
+            ("FONTNAME", (0, 0), (-1, -1), "Helvetica-Bold"),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#f8fafc")),
+        ]))
+        story.append(kpi_tbl)
         story.append(Spacer(1, 10))
 
-        story.append(Paragraph("2. Detailed Technical Findings", h1))
+        # Section 2: All Tools Results
+        story.append(Paragraph("2. All Tools Results Summary", h1))
+        tm_rows = [["Tool", "Status", "Findings", "Endpoints", "Artifacts", "Summary"]]
+        for tr in data["tool_results_matrix"][:30]:
+            tm_rows.append([tr["tool"][:24], tr["status"][:14], str(tr["findings_count"]), str(tr["endpoints_count"]), str(tr["artifacts_count"]), (tr["summary"] or "-")[:56]])
+        tm_tbl = Table(tm_rows, repeatRows=1, colWidths=[96, 62, 46, 52, 48, 232])
+        tm_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, -1), 7.2),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        story.append(tm_tbl)
+        story.append(Spacer(1, 8))
+
+        # Section 3: PathPlunderer & Directory Discovery
+        story.append(Paragraph("3. PathPlunderer & Directory Discovery Results", h1))
+        dd_rows = [["Discovered Path URL", "Status", "Source", "Classification"]]
+        for d in data["dir_discovery_results"][:80]:
+            dd_rows.append([d["url"][:70], str(d["status_code"] if d["status_code"] is not None else "-"), d["source"][:20], "Sensitive/Check" if d["sensitive"] else "Directory"])
+        if len(dd_rows) == 1:
+            dd_rows.append(["No PathPlunderer results recorded.", "-", "-", "-"])
+        dd_tbl = Table(dd_rows, repeatRows=1, colWidths=[290, 48, 108, 90])
+        dd_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#047857")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, -1), 7.2),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#ecfdf5")]),
+        ]))
+        story.append(dd_tbl)
+        story.append(Spacer(1, 8))
+
+        # Section 4: Detailed Technical Findings
+        story.append(Paragraph("4. Detailed Technical Findings", h1))
         if not data["findings"]:
             story.append(Paragraph("No security findings recorded.", body))
         for idx, f in enumerate(data["findings"], 1):
+            sc = _SEV_COLORS.get(f["severity"], "#334155")
+            fh_style = ParagraphStyle(f"FH_{idx}", parent=h2, textColor=colors.HexColor(sc))
             cvss_str = str(f["cvss"]) if f.get("cvss") is not None else "N/A"
-            story.append(Paragraph(html.escape(f"{idx}. [{f['severity'].upper()}] {f['title']}"), h2))
+            story.append(Paragraph(html.escape(f"{idx}. [{f['severity'].upper()}] {f['title']} ({f['detection_tool']})"), fh_style))
             story.append(Paragraph(html.escape(
-                f"Asset: {f['asset']} | Endpoint: {f['affected_endpoint'] or 'N/A'} | Port/Service: {f['port'] or '-'} / {f['service'] or '-'} | "
-                f"Tool: {f['detection_tool']} {f['tool_version']} | Source: {f['evidence_source_type']} | "
-                f"Confidence: {f['confidence']} | Likelihood: {f['likelihood']} | CVSS: {cvss_str} | "
-                f"OWASP: {f['owasp_category'] or '-'} | CWE: {f['cwe'] or '-'} | CVE: {f['cve'] or '-'}"
+                f"Asset: {f['asset']} | Endpoint: {f['affected_endpoint'] or 'N/A'} | "
+                f"Confidence: {f['confidence']} | CVSS: {cvss_str} | CWE: {f['cwe'] or '-'} | CVE: {f['cve'] or '-'}"
             ), body))
-            story.append(Paragraph(html.escape(f"Method/Command: {f['assessment_method'] or '-'}"), body))
-            story.append(Paragraph(html.escape(f"Summary & Impact: {f['technical_impact'] or f['description']}"), body))
+            story.append(Paragraph(html.escape(f"Impact: {f['technical_impact'] or f['description']}"), body))
             story.append(Paragraph(html.escape(f"Evidence: {f['evidence'] or 'N/A'}"), mono))
-            if f["http_request_excerpt"] or f["http_response_excerpt"]:
-                story.append(Paragraph(html.escape(f"HTTP Excerpt: {f['http_request_excerpt']} -> {f['http_response_excerpt']}"), mono))
-            if f.get("reproduction_summary"):
-                story.append(Paragraph(html.escape(f"Safe Reproduction: {f['reproduction_summary']}"), body))
             if f["screenshot_path"] and Path(f["screenshot_path"]).is_file():
                 story.append(RLImage(f["screenshot_path"], width=420, height=220, kind="proportional"))
             story.append(Paragraph(html.escape(f"Remediation: {f['recommended_fix'] or 'Review configuration.'}"), body))
-            if f["references"]:
-                story.append(Paragraph(html.escape(f"References: {', '.join(f['references'][:5])}"), body))
-            story.append(Spacer(1, 6))
+            story.append(Spacer(1, 5))
 
-        story.append(Paragraph("3. Assets Assessed", h1))
+        # Section 5: Assets & Evidence
+        story.append(Paragraph("5. Assets, Open Ports & Evidence Artifacts", h1))
         table_data = [["Type", "Asset", "Port", "Service", "Status"]]
         for a in data["assets"][:80]:
-            table_data.append([
-                a["asset_type"],
-                a["value"][:42],
-                str(a["port"] or "-"),
-                (a["service_name"] or "-")[:22],
-                a["verification_status"],
-            ])
-        t = Table(table_data, repeatRows=1)
+            table_data.append([a["asset_type"], a["value"][:42], str(a["port"] or "-"), (a["service_name"] or "-")[:22], a["verification_status"]])
+        t = Table(table_data, repeatRows=1, colWidths=[72, 220, 44, 120, 80])
         t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTSIZE", (0, 0), (-1, -1), 8),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
         ]))
         story.append(t)
-        story.append(Spacer(1, 10))
-
-        story.append(Paragraph("4. Methodology & Appendix", h1))
-        story.append(
-            Paragraph(
-                html.escape(
-                    f"Rate limit: {data['scope']['rate_limit_rps']} req/s | Max concurrent targets: {data['scope']['max_concurrent_targets']}. "
-                    "All credentials, API keys, and tokens are redacted prior to export."
-                ),
-                body,
-            )
-        )
-        for task in data["tasks"][:15]:
-            story.append(Paragraph(html.escape(f"• {task['id']} [{task['mode']}] {task['tool']} ({task['status']}): {task['executed_command'] or 'internal'}"), mono))
+        for ev in data["evidence_artifacts"][:25]:
+            story.append(Paragraph(html.escape(f"• [{ev['tool']}] {ev['artifact_type']} — {ev['target']}: {ev['summary']}"), mono))
 
         doc.build(story)
         return out

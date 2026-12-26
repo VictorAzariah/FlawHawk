@@ -58,6 +58,7 @@ export function WebAssessmentPage({
   const [epSource, setEpSource] = useState('')
   const [epCat, setEpCat] = useState('')
   const [epWorkingOnly, setEpWorkingOnly] = useState(false)
+  const [epCleanOnly, setEpCleanOnly] = useState(true)
   const [epQuery, setEpQuery] = useState('')
   const [epLoading, setEpLoading] = useState(false)
 
@@ -456,6 +457,29 @@ export function WebAssessmentPage({
             </div>
           </div>
 
+          {(() => {
+            const ppRows = endpoints.filter((e) => e.source.toLowerCase().includes('pathplunderer') || e.source.toLowerCase().includes('gobuster') || e.source.toLowerCase().includes('feroxbuster'))
+            if (ppRows.length === 0) return null
+            const okCnt = ppRows.filter((e) => e.status_code != null && e.status_code >= 200 && e.status_code < 300).length
+            const redirCnt = ppRows.filter((e) => e.status_code != null && e.status_code >= 300 && e.status_code < 400).length
+            return (
+              <div className="bg-emerald-950/25 border border-emerald-700/50 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-emerald-100">
+                  <strong>PathPlunderer / Directory Discovery Results:</strong>{' '}
+                  <span className="font-mono text-emerald-300">{ppRows.length}</span> path(s) found
+                  (<span className="text-emerald-300">{okCnt} 2xx</span>, <span className="text-cyan-300">{redirCnt} 3xx</span>) — click any URL below to inspect manually.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEpSource(epSource === 'pathplunderer' ? '' : 'pathplunderer')}
+                  className="px-2.5 py-1 rounded bg-emerald-800 hover:bg-emerald-700 text-white text-[11px] font-semibold"
+                >
+                  {epSource === 'pathplunderer' ? 'Show All Sources' : 'Filter PathPlunderer Only'}
+                </button>
+              </div>
+            )
+          })()}
+
           <div className="flex flex-wrap gap-2">
             <input
               value={epQuery}
@@ -466,11 +490,11 @@ export function WebAssessmentPage({
             />
             <select value={epSource} onChange={(e) => setEpSource(e.target.value)} className="p-2 rounded bg-[#101010] border border-zinc-800 text-zinc-100">
               <option value="">All Sources</option>
+              <option value="pathplunderer">pathplunderer</option>
               <option value="katana">katana</option>
               <option value="katana_js">katana_js</option>
               <option value="urlscan">urlscan</option>
               <option value="wayback_cdx">wayback_cdx</option>
-              <option value="pathplunderer">pathplunderer</option>
               <option value="gobuster">gobuster</option>
               <option value="feroxbuster">feroxbuster</option>
               <option value="arjun">arjun</option>
@@ -488,6 +512,10 @@ export function WebAssessmentPage({
               <input type="checkbox" checked={epWorkingOnly} onChange={(e) => setEpWorkingOnly(e.target.checked)} className="accent-emerald-500" />
               Working (2xx/3xx)
             </label>
+            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#050505] border border-zinc-800 text-cyan-300 cursor-pointer">
+              <input type="checkbox" checked={epCleanOnly} onChange={(e) => setEpCleanOnly(e.target.checked)} className="accent-cyan-500" />
+              Hide noisy archive URLs
+            </label>
           </div>
 
           <div className="overflow-auto max-h-[460px] border border-zinc-800/80 rounded">
@@ -503,18 +531,32 @@ export function WebAssessmentPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
-                {endpoints.filter((ep) => !epWorkingOnly || (ep.status_code != null && ep.status_code >= 200 && ep.status_code < 400)).length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="p-4 text-zinc-500 text-center">
-                      No endpoints match current filter. Run Mode 3 Web Assessment, Katana Crawl, or Parameter Mining.
-                    </td>
-                  </tr>
-                )}
-                {endpoints
-                  .filter((ep) => !epWorkingOnly || (ep.status_code != null && ep.status_code >= 200 && ep.status_code < 400))
-                  .map((ep) => (
+                {(() => {
+                  const visible = endpoints
+                    .filter((ep) => !epWorkingOnly || (ep.status_code != null && ep.status_code >= 200 && ep.status_code < 400))
+                    .filter((ep) => !epCleanOnly || ep.url.length <= 180)
+                    .sort((a, b) => {
+                      const aDir = a.source.toLowerCase().includes('pathplunderer') ? 0 : 1
+                      const bDir = b.source.toLowerCase().includes('pathplunderer') ? 0 : 1
+                      if (aDir !== bDir) return aDir - bDir
+                      const aOk = a.status_code != null && a.status_code >= 200 && a.status_code < 400 ? 0 : 1
+                      const bOk = b.status_code != null && b.status_code >= 200 && b.status_code < 400 ? 0 : 1
+                      return aOk - bOk
+                    })
+                  if (visible.length === 0) {
+                    return (
+                      <tr>
+                        <td colSpan={6} className="p-4 text-zinc-500 text-center">
+                          No endpoints match current filter. Run Mode 3 Web Assessment, Katana Crawl, or Parameter Mining.
+                        </td>
+                      </tr>
+                    )
+                  }
+                  return visible.map((ep) => (
                   <tr key={ep.id} className="hover:bg-[#101010]">
-                    <td className="p-2.5 font-mono text-[11px] text-zinc-100 break-all max-w-md">{ep.url}</td>
+                    <td className="p-2.5 font-mono text-[11px] break-all max-w-md">
+                      <a href={ep.url} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline">{ep.url}</a>
+                    </td>
                     <td className="p-2.5 font-mono text-[11px] text-cyan-300">{ep.method}</td>
                     <td className="p-2.5 text-[11px] text-zinc-400">{ep.source}</td>
                     <td className="p-2.5 font-mono text-[11px]">
@@ -547,7 +589,8 @@ export function WebAssessmentPage({
                       </div>
                     </td>
                   </tr>
-                ))}
+                ))
+                })()}
               </tbody>
             </table>
           </div>

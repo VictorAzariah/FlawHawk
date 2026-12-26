@@ -10,7 +10,7 @@ import asyncio
 import ipaddress
 import re
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
@@ -38,6 +38,25 @@ def is_public_domain(host: str) -> bool:
     return True
 
 
+_NOISY_FUZZ_RE = re.compile(r"(.{6,20}?)\1{3,}|union\s+all\s+select|createelement\(|onfocus=|eval\(atob", re.IGNORECASE)
+
+
+def _is_noisy_archive_url(url: str) -> bool:
+    if len(url) > 220:
+        return True
+    if _NOISY_FUZZ_RE.search(url):
+        return True
+    return False
+
+
+def _endpoint_dedup_key(url: str) -> str:
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        params = ",".join(sorted({k.lower() for k, _ in parse_qsl(p.query, keep_blank_values=True)}))
+        return f"{p.scheme.lower()}://{host}{p.path.lower()}?{params}"
+    except Exception:
+        return url.lower()
 def _belongs_to_domain(url: str, domain: str) -> bool:
     try:
         parsed = urlparse(url)
@@ -70,8 +89,9 @@ async def fetch_urlscan_endpoints(domain: str, *, limit: int = 150, timeout_sec:
                 page_url = str(((item or {}).get("page") or {}).get("url") or "").strip()
                 task_url = str(((item or {}).get("task") or {}).get("url") or "").strip()
                 for cand in (page_url, task_url):
-                    if cand and cand not in seen and _belongs_to_domain(cand, domain) and not _SKIP_EXT_RE.search(cand):
-                        seen.add(cand)
+                    dk = _endpoint_dedup_key(cand)
+                    if cand and dk not in seen and _belongs_to_domain(cand, domain) and not _SKIP_EXT_RE.search(cand) and not _is_noisy_archive_url(cand):
+                        seen.add(dk)
                         out.append(cand)
                         if len(out) >= limit:
                             return out
@@ -111,8 +131,9 @@ async def fetch_wayback_cdx_endpoints(domain: str, *, limit: int = 400, timeout_
                 if not isinstance(row, list) or not row:
                     continue
                 cand = str(row[0] or "").strip()
-                if cand and cand not in seen and _belongs_to_domain(cand, domain) and not _SKIP_EXT_RE.search(cand):
-                    seen.add(cand)
+                dk = _endpoint_dedup_key(cand)
+                if cand and dk not in seen and _belongs_to_domain(cand, domain) and not _SKIP_EXT_RE.search(cand) and not _is_noisy_archive_url(cand):
+                    seen.add(dk)
                     out.append(cand)
                     if len(out) >= limit:
                         return out

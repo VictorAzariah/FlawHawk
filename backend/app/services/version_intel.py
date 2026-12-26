@@ -249,7 +249,10 @@ def normalize_product_version(product: str, version: str = "", extrainfo: str = 
             vendor = parts[2]
             norm_prod = norm_prod or parts[3]
 
-    if "apache" in norm_prod or "httpd" in norm_prod:
+    if "microsoft" in norm_prod or "iis" in norm_prod:
+        norm_prod = "iis"
+        vendor = vendor or "microsoft"
+    elif "apache" in norm_prod or ("httpd" in norm_prod and "microsoft" not in norm_prod and "iis" not in norm_prod):
         norm_prod = "apache"
         vendor = vendor or "apache"
     elif "openssh" in norm_prod:

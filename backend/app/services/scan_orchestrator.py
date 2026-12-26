@@ -1126,7 +1126,8 @@ class ScanOrchestrator:
                             ctx.log("Nuclei cancelled by user; continuing remaining web pipeline stages.", level="WARN")
                         elif rem_n.get("installed"):
                             n_findings = [NucleiFindingRecord(**item) for item in (rem_n.get("findings") or [])]
-                            self.db.record_tool_execution("nuclei", status="completed" if int(rem_n.get("exit_code", 0)) == 0 else "failed", error=str(rem_n.get("stderr", ""))[:200], duration_sec=time.monotonic() - t0)
+                            nuc_rc = int(rem_n.get("exit_code", 0))
+                            self.db.record_tool_execution("nuclei", status="completed" if nuc_rc == 0 else "failed", error="" if nuc_rc == 0 else str(rem_n.get("stderr", ""))[:200], duration_sec=time.monotonic() - t0)
                             self._record_evidence(
                                 project_id=project_id, task_id=ctx.task_id, artifact_type="nuclei_jsonl",
                                 tool="nuclei", tool_version=str(rem_n.get("tool_version", "")), target=url,
@@ -1191,7 +1192,22 @@ class ScanOrchestrator:
             used = str(dir_summary.get("tool_used") or "pathplunderer")
             self.db.record_tool_execution(used, status="completed", duration_sec=time.monotonic() - t0)
             eps = dir_summary.get("endpoints") or []
+            if eps:
+                self._record_evidence(
+                    project_id=project_id,
+                    task_id=ctx.task_id,
+                    artifact_type="directory_discovery",
+                    tool=used,
+                    tool_version="4.3" if "pathplunderer" in used else "",
+                    target=url,
+                    executed_command=str((dir_summary.get("execution") or {}).command_str if hasattr(dir_summary.get("execution"), "command_str") else f"{used} -u {url}"),
+                    summary=f"Discovered {len(eps)} path(s): " + ", ".join(f"{e.path} ({e.status_code})" for e in eps[:18]),
+                )
             ctx.update(urls_discovered=len(eps))
+            _HIGH_SENS = {".env", ".git/head", "phpinfo.php", "web.config", ".htpasswd", "wp-config.php", "wp-config.php.bak"}
+            _MED_SENS = {"_vti_cnf", "_vti_bin", "cgi-bin", "server-status", "server-info", "admin", "administrator", "backup", "backups", "config", "db", "debug", "logs", ".htaccess"}
+            _INFO_SENS = {"aspnet_client", "robots.txt", "sitemap.xml", "crossdomain.xml", "templates", "uploads", "swagger", "api-docs", "graphql"}
+            dir_check_urls: List[str] = []
             for ep in eps:
                 self._record_discovered_endpoint(
                     project_id=project_id,
@@ -1201,27 +1217,83 @@ class ScanOrchestrator:
                     source=ep.source_tool or used,
                     status_code=ep.status_code,
                 )
-                if ep.path.lstrip("/") in (".env", ".git/HEAD", "phpinfo.php", "server-status"):
+                norm_p = ep.path.strip("/").lower()
+                base_p = norm_p.split("/", 1)[0]
+                if norm_p in _HIGH_SENS or base_p in _HIGH_SENS:
+                    sev_p = "high" if ep.status_code == 200 else "medium"
                     self.findings.upsert_finding(
-                        project_id=project_id,
-                        asset=url,
-                        ip_address=ip_address,
-                        domain=domain,
-                        port=port,
-                        service="http/https",
-                        title=f"Sensitive Path Accessible ({ep.path})",
-                        description=f"Directory discovery detected HTTP {ep.status_code} at {ep.url}.",
-                        severity="high" if ep.status_code == 200 else "informational",
-                        confidence="medium",
-                        cwe="CWE-538",
-                        evidence=f"URL: {ep.url} | Status: {ep.status_code} | Size: {ep.content_length}",
-                        affected_endpoint=ep.url,
-                        detection_tool=ep.source_tool,
+                        project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
+                        service="http/https", title=f"Sensitive Path Exposed ({ep.path})",
+                        description=f"Directory discovery ({ep.source_tool or used}) detected HTTP {ep.status_code} at {ep.url}.",
+                        severity=sev_p, confidence="medium", cwe="CWE-538",
+                        evidence=f"URL: {ep.url} | Status: {ep.status_code} | Size: {ep.content_length} | Source: {ep.source_tool or used}",
+                        affected_endpoint=ep.url, detection_tool=ep.source_tool or used,
                         assessment_method="Rate-limited directory discovery using approved wordlist",
                         recommended_fix="Restrict access to internal configuration, VCS, or status endpoints.",
                         assessment_run_id=run_id,
                     )
                     findings_created += 1
+                elif norm_p in _MED_SENS or base_p in _MED_SENS:
+                    self.findings.upsert_finding(
+                        project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
+                        service="http/https", title=f"Sensitive Directory / Endpoint Discovered ({ep.path})",
+                        description=f"Directory discovery ({ep.source_tool or used}) found HTTP {ep.status_code} at {ep.url}. Manually verify authorization and exposure.",
+                        severity="medium" if ep.status_code == 200 else "low", confidence="medium", cwe="CWE-548",
+                        evidence=f"URL: {ep.url} | Status: {ep.status_code} | Size: {ep.content_length} | Source: {ep.source_tool or used}",
+                        affected_endpoint=ep.url, detection_tool=ep.source_tool or used,
+                        assessment_method="Rate-limited directory discovery using approved wordlist",
+                        recommended_fix="Confirm the directory is intentionally exposed, disable legacy extensions (e.g., FrontPage _vti_cnf/cgi-bin), and enforce access controls.",
+                        assessment_run_id=run_id,
+                    )
+                    findings_created += 1
+                elif norm_p in _INFO_SENS or base_p in _INFO_SENS:
+                    self.findings.upsert_finding(
+                        project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
+                        service="http/https", title=f"Interesting Path Discovered ({ep.path})",
+                        description=f"Directory discovery ({ep.source_tool or used}) found HTTP {ep.status_code} at {ep.url}.",
+                        severity="informational", confidence="medium", cwe="CWE-200",
+                        evidence=f"URL: {ep.url} | Status: {ep.status_code} | Size: {ep.content_length} | Source: {ep.source_tool or used}",
+                        affected_endpoint=ep.url, detection_tool=ep.source_tool or used,
+                        assessment_method="Rate-limited directory discovery using approved wordlist",
+                        recommended_fix="Review disclosed paths/metadata and remove unused server artifacts.",
+                        assessment_run_id=run_id,
+                    )
+                    findings_created += 1
+                if ep.status_code in (200, 301, 302) and "." not in ep.path.rsplit("/", 1)[-1]:
+                    dir_check_urls.append(ep.url.rstrip("/") + "/")
+
+            # Safe directory listing check on discovered folders (read-only single GET per folder, max 12)
+            if dir_check_urls:
+                import httpx as _hx
+                _cl_kw: Dict[str, Any] = {"timeout": 6.0, "follow_redirects": True, "verify": False}
+                if eff_proxy:
+                    _cl_kw["proxy"] = eff_proxy
+                try:
+                    async with _hx.AsyncClient(**_cl_kw) as _dc:
+                        for d_url in list(dict.fromkeys(dir_check_urls))[:12]:
+                            if not self.scope_engine.check_target(project_id, d_url, "web_assessment").allowed:
+                                continue
+                            try:
+                                _dr = await _dc.get(d_url)
+                                _body = (_dr.text or "")[:8000].lower()
+                                if _dr.status_code == 200 and any(sig in _body for sig in ("<title>index of", "to parent directory", "[to parent directory]", "<h1>index of", "directory listing for")):
+                                    self.findings.upsert_finding(
+                                        project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
+                                        service="http/https", title=f"Directory Listing Enabled ({urlparse(d_url).path})",
+                                        description=f"HTTP GET {d_url} returned an open directory listing exposing files/folders.",
+                                        severity="medium", confidence="confirmed", cwe="CWE-548",
+                                        evidence=f"GET {d_url} -> HTTP 200 | Matched directory index marker.",
+                                        affected_endpoint=d_url, detection_tool=used,
+                                        assessment_method="Safe read-only HTTP GET check on PathPlunderer-discovered directory",
+                                        recommended_fix="Disable directory browsing/autoindex on the web server (e.g., IIS Directory Browsing off, Apache Options -Indexes, Nginx autoindex off).",
+                                        assessment_run_id=run_id,
+                                    )
+                                    findings_created += 1
+                            except Exception:
+                                continue
+                except Exception:
+                    pass
+            self._sync_run_metrics(ctx, project_id, run_id, include_rate=True)
 
         # Stage 4: Katana Scope-Locked Web & JS Endpoint Crawling
         crawl_res: Dict[str, Any] = {}
@@ -1424,7 +1496,14 @@ class ScanOrchestrator:
                     if rem_wp.get("cancelled_by_user"):
                         ctx.log("Wapiti cancelled by user; continuing remaining web pipeline stages.", level="WARN")
                     elif rem_wp.get("installed"):
-                        self.db.record_tool_execution("wapiti", status="completed" if int(rem_wp.get("exit_code", 0)) == 0 else "failed", error=str(rem_wp.get("stderr", ""))[:200], duration_sec=time.monotonic() - t0)
+                        wp_rc = int(rem_wp.get("exit_code", 0))
+                        self.db.record_tool_execution("wapiti", status="completed" if wp_rc == 0 else "failed", error="" if wp_rc == 0 else str(rem_wp.get("stderr", ""))[:200], duration_sec=time.monotonic() - t0)
+                        self._record_evidence(
+                            project_id=project_id, task_id=ctx.task_id, artifact_type="wapiti_json",
+                            tool="wapiti", tool_version=str(rem_wp.get("tool_version", "")), target=url,
+                            executed_command=str(rem_wp.get("command_str", "")),
+                            summary=f"Findings={len(rem_wp.get('findings') or [])}, exit={wp_rc}",
+                        )
                         for wf in (rem_wp.get("findings") or []):
                             self.findings.upsert_finding(
                                 project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,
@@ -1470,6 +1549,11 @@ class ScanOrchestrator:
                     if rem_ww.get("installed") and not rem_ww.get("cancelled_by_user"):
                         self.db.record_tool_execution("whatweb", status="completed" if int(rem_ww.get("exit_code", 0)) == 0 else "failed")
                         rem_ww_tech = list(rem_ww.get("tech") or [])
+                        self._record_evidence(
+                            project_id=project_id, task_id=ctx.task_id, artifact_type="whatweb_json",
+                            tool="whatweb", target=url, executed_command=f"whatweb -a 1 {url}",
+                            summary=f"Technologies ({len(rem_ww_tech)}): {', '.join(rem_ww_tech[:15]) or 'none'}",
+                        )
                         all_tech = sorted(set(all_tech + rem_ww_tech))
                         if rem_ww_tech:
                             findings_created += await self._evaluate_text_banners_and_intel(
@@ -1515,7 +1599,14 @@ class ScanOrchestrator:
                     if rem_nk.get("cancelled_by_user"):
                         ctx.log("Nikto cancelled by user; continuing remaining web pipeline stages.", level="WARN")
                     elif rem_nk.get("installed"):
-                        self.db.record_tool_execution("nikto", status="completed" if int(rem_nk.get("exit_code", 0)) == 0 else "failed")
+                        nk_rc = int(rem_nk.get("exit_code", 0))
+                        self.db.record_tool_execution("nikto", status="completed" if nk_rc == 0 else "failed")
+                        self._record_evidence(
+                            project_id=project_id, task_id=ctx.task_id, artifact_type="nikto_json",
+                            tool="nikto", tool_version=str(rem_nk.get("tool_version", "")), target=url,
+                            executed_command=str(rem_nk.get("command_str", "")),
+                            summary=f"Findings={len(rem_nk.get('findings') or [])}, exit={nk_rc}",
+                        )
                         for nkf in (rem_nk.get("findings") or []):
                             self.findings.upsert_finding(
                                 project_id=project_id, asset=url, ip_address=ip_address, domain=domain, port=port,

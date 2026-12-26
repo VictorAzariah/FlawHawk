@@ -442,3 +442,59 @@ def test_live_stats_flags_and_no_premature_timeouts():
     assert res.exit_code == 0
     assert res.cancelled_by_user is False
     assert any(u.get("current_rate") == 9.0 and u.get("progress") == 45.0 and u.get("live_findings_hint") == 2 for u in updates)
+
+
+def test_iis_normalization_nikto_stdout_archive_noise_and_colorful_report(api_client, tmp_path: Path):
+    from app.adapters.additional_tools import parse_nikto_stdout, parse_nikto_json
+    from app.services.passive_url_intel import _is_noisy_archive_url
+    from app.services.version_intel import normalize_product_version
+
+    # Microsoft IIS httpd must NEVER be misclassified as Apache
+    iis_norm = normalize_product_version("Microsoft IIS httpd", "8.5")
+    assert iis_norm["product"] == "iis"
+    assert iis_norm["vendor"] == "microsoft"
+    ap_norm = normalize_product_version("Apache httpd", "2.4.49")
+    assert ap_norm["product"] == "apache"
+
+    # Nikto stdout fallback captures real findings & drops FAIL DNS errors
+    raw_nikto = (
+        "+ [FAIL] /: ERROR: Cannot resolve hostname 'x' because 'Temporary failure'.\n"
+        "+ [999979] /aspnet_client: RFC-1918 IP address found in the 'location' header. The IP is \"10.0.0.14\".\n"
+        "+ [013587] /: Suggested security header missing: content-security-policy.\n"
+    )
+    parsed_nk = parse_nikto_stdout(raw_nikto, "http://example.com")
+    assert len(parsed_nk) == 2
+    assert parsed_nk[0]["severity"] == "medium"
+    assert "999979" in parsed_nk[0]["title"]
+    assert parse_nikto_json('[{"vulnerabilities":[{"id":"FAIL","msg":"ERROR: Cannot resolve hostname"}]}]', "http://example.com") == []
+
+    # Archive noise filter drops fuzzer spam while keeping real endpoints
+    assert _is_noisy_archive_url("http://example.com/t/fit.txt?5-Excellent5-Excellent5-Excellent5-Excellent5-Excellent")
+    assert not _is_noisy_archive_url("http://example.com/Login.asp?RetURL=/Default.asp")
+
+    # Prefix source filter & colorful multi-format reports include PathPlunderer + all tools
+    client, test_app = api_client
+    pid = _create_project(client, name="ReportUpgradeProj")
+    db = test_app.state.container.db
+    db.upsert_discovered_endpoint(
+        project_id=pid, url="http://example.com/_vti_cnf", method="GET",
+        source="pathplunderer_v4.3", status_code=301, parameters=[], suspected_categories=[],
+    )
+    db.upsert_discovered_endpoint(
+        project_id=pid, url="http://example.com/Login.asp?id=1", method="GET",
+        source="wayback_cdx", status_code=200, parameters=["id"], suspected_categories=["sqli_candidate"],
+    )
+    filtered = db.list_discovered_endpoints(pid, source="pathplunderer")
+    assert len(filtered) == 1 and filtered[0]["source"] == "pathplunderer_v4.3"
+
+    rg = test_app.state.container.reports
+    html_path = rg.generate_html(pid, output_path=tmp_path / "r.html")
+    docx_path = rg.generate_docx(pid, output_path=tmp_path / "r.docx")
+    pdf_path = rg.generate_pdf(pid, output_path=tmp_path / "r.pdf")
+    html_txt = html_path.read_text(encoding="utf-8")
+    assert "PathPlunderer &amp; Directory Discovery Results" in html_txt
+    assert "http://example.com/_vti_cnf" in html_txt
+    assert "All Tools Results" in html_txt
+    assert "Severity Donut" in html_txt
+    assert docx_path.is_file() and docx_path.stat().st_size > 1000
+    assert pdf_path.is_file() and pdf_path.stat().st_size > 1000

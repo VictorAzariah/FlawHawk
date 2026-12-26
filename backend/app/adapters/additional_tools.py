@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -110,6 +111,47 @@ async def run_whatweb_fingerprint(
     return res, parse_whatweb_json(raw)
 
 
+_NIKTO_STDOUT_RE = re.compile(r"^\+\s+\[([^\]]+)\]\s+(\S*?):\s+(.+)$")
+
+
+def _nikto_finding_dict(item_id: str, url: str, msg: str, method: str, target_url: str) -> Optional[Dict[str, Any]]:
+    clean_id = str(item_id or "misconfig").strip()
+    clean_msg = str(msg or "").strip()
+    if not clean_msg or clean_id.upper() == "FAIL" or "cannot resolve hostname" in clean_msg.lower():
+        return None
+    low_m = clean_msg.lower()
+    sev = "medium" if any(k in low_m for k in ("rfc-1918", "private ip", "internal ip", "cve-", "directory indexing", "password", "backup", "sql", "rce")) else "low"
+    rel = str(url or "/")
+    ep = rel if rel.startswith("http") else f"{target_url.rstrip('/')}/{rel.lstrip('/')}"
+    return {
+        "title": f"Nikto Web Finding ({clean_id})",
+        "severity": sev,
+        "confidence": "medium",
+        "cwe": "CWE-200" if any(k in low_m for k in ("ip", "disclos", "banner", "directory indexing")) else "CWE-16",
+        "evidence": f"{method or 'GET'} {rel} — {clean_msg[:400]}",
+        "affected_endpoint": ep,
+        "description": clean_msg,
+        "recommended_fix": "Review server configuration or remove unnecessary exposed resource.",
+        "detection_tool": "nikto",
+    }
+
+
+def parse_nikto_stdout(raw_stdout: str, target_url: str) -> List[Dict[str, Any]]:
+    """Fallback parser for Nikto stdout `+ [ID] /path: msg` lines when JSON output is incomplete/aborted."""
+    findings: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for line in (raw_stdout or "").splitlines():
+        m = _NIKTO_STDOUT_RE.match(line.strip())
+        if not m:
+            continue
+        item_id, rel_path, msg = m.group(1), m.group(2), m.group(3)
+        f = _nikto_finding_dict(item_id, rel_path or "/", msg, "GET", target_url)
+        if f and f["evidence"] not in seen:
+            seen.add(f["evidence"])
+            findings.append(f)
+    return findings
+
+
 def parse_nikto_json(raw_text: str, target_url: str) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     if not raw_text.strip():
@@ -119,28 +161,18 @@ def parse_nikto_json(raw_text: str, target_url: str) -> List[Dict[str, Any]]:
     except json.JSONDecodeError:
         return findings
     hosts = data if isinstance(data, list) else [data]
+    seen: set[str] = set()
     for h in hosts:
         if not isinstance(h, dict):
             continue
         vulns = h.get("vulnerabilities") or []
-        for v in vulns[:20]:
+        for v in vulns[:50]:
             if not isinstance(v, dict):
                 continue
-            msg = str(v.get("msg") or "")
-            url = str(v.get("url") or "/")
-            if not msg:
-                continue
-            findings.append({
-                "title": f"Nikto Web Finding ({v.get('id', 'misconfig')})",
-                "severity": "low",
-                "confidence": "medium",
-                "cwe": "CWE-16",
-                "evidence": f"{v.get('method', 'GET')} {url} — {msg[:400]}",
-                "affected_endpoint": f"{target_url.rstrip('/')}/{url.lstrip('/')}",
-                "description": msg,
-                "recommended_fix": "Review server configuration or remove unnecessary exposed resource.",
-                "detection_tool": "nikto",
-            })
+            f = _nikto_finding_dict(str(v.get("id", "misconfig")), str(v.get("url") or "/"), str(v.get("msg") or ""), str(v.get("method", "GET")), target_url)
+            if f and f["evidence"] not in seen:
+                seen.add(f["evidence"])
+                findings.append(f)
     return findings
 
 
@@ -163,7 +195,13 @@ async def run_nikto_safe(
             args = [nikto_bin, "-h", target_url, "-Tuning", "12345789abc", "-Format", "json", "-o", str(out_path)]
         res = await run_managed_subprocess(ctx, args, cwd=tmpdir, timeout_sec=timeout_sec, tool_version=ver)
         raw = out_path.read_text(encoding="utf-8", errors="ignore") if out_path.is_file() else ""
-        return res, parse_nikto_json(raw, target_url)
+        findings = parse_nikto_json(raw, target_url)
+        seen = {f["evidence"] for f in findings}
+        for sf in parse_nikto_stdout(res.stdout, target_url):
+            if sf["evidence"] not in seen:
+                seen.add(sf["evidence"])
+                findings.append(sf)
+        return res, findings
 
 
 # --- TLS & SSH AUDIT TOOLS ---

@@ -1166,8 +1166,9 @@ class Database:
         sql = "SELECT * FROM discovered_endpoints WHERE project_id = ?"
         params: List[Any] = [project_id]
         if source.strip():
-            sql += " AND source = ?"
-            params.append(source.strip())
+            src_clean = source.strip()
+            sql += " AND (source = ? OR source LIKE ?)"
+            params.extend([src_clean, f"{src_clean}%"])
         sql += " ORDER BY updated_at DESC, url ASC LIMIT ?"
         params.append(max(1, min(int(limit), 2000)))
         with self.connection() as conn:
