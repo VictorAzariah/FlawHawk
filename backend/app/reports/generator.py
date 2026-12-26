@@ -108,7 +108,8 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def _clean_text_output(text: str) -> str:
-    return _XML_CTRL_RE.sub("", _ANSI_RE.sub("", text or ""))
+    from app.core.output_filter import clean_tool_output
+    return clean_tool_output(text or "", strip_flawhawk_telemetry=True)
 
 
 def _read_safe_artifact_raw(raw_path: str, max_chars: Optional[int] = None) -> str:

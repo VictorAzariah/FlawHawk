@@ -183,18 +183,29 @@ async def run_managed_subprocess(
     async def _read_stream(stream: Optional[asyncio.StreamReader], sink: List[str], level: str) -> None:
         if stream is None:
             return
+        from app.core.output_filter import is_noise_output_line, strip_ansi_and_ctrl
         is_err = level == "WARN"
         while True:
             line = await stream.readline()
             if not line:
                 break
-            text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            raw_text = line.decode("utf-8", errors="replace").rstrip("\r\n")
             if redact_values:
                 from app.core.security import redact_secrets
-                text = redact_secrets(text, redact_values)
-            sink.append(text)
-            if ctx and text:
-                if not _parse_telemetry_line(text, is_err):
+                raw_text = redact_secrets(raw_text, redact_values)
+            segments = raw_text.split("\r") if "\r" in raw_text else [raw_text]
+            for seg in segments:
+                text = strip_ansi_and_ctrl(seg, strip_cr=True).rstrip()
+                if not text and "\r" in raw_text:
+                    continue
+                if ctx and text and _parse_telemetry_line(text, is_err):
+                    if not (is_nuclei and is_err):
+                        sink.append(text)
+                    continue
+                if text and is_noise_output_line(text):
+                    continue
+                sink.append(text)
+                if ctx and text:
                     if not (is_nmap and text.lstrip().startswith("<")):
                         ctx.log(text, level=level)
 

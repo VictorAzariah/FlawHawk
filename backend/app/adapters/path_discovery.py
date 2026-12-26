@@ -452,7 +452,9 @@ class DirectoryDiscoveryService:
             try:
                 pp_output = await asyncio.to_thread(_run_pp_captured)
                 if ctx and pp_output:
-                    for raw_ln in pp_output.splitlines():
+                    from app.core.output_filter import clean_tool_output
+                    cleaned_pp = clean_tool_output(pp_output, strip_flawhawk_telemetry=False)
+                    for raw_ln in cleaned_pp.splitlines():
                         clean_ln = raw_ln.strip()
                         if clean_ln:
                             ctx.log(clean_ln[:300])

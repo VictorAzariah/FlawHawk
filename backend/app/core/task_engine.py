@@ -341,7 +341,9 @@ class TaskEngine:
         self._emit({"type": "task_updated", "task_id": task_id, "updates": updates})
 
     def append_log(self, task_id: str, message: str, level: str = "INFO") -> None:
-        clean_msg = redact_secrets(message.rstrip())
+        from app.core.output_filter import split_and_filter_cr_line
+        segs = split_and_filter_cr_line(redact_secrets(message.rstrip()), strip_flawhawk_telemetry=False)
+        clean_msg = "\n".join(s for s in segs if s.strip()).strip()
         if not clean_msg:
             return
         now = utcnow_iso()

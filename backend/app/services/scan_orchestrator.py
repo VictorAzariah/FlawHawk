@@ -792,7 +792,8 @@ class ScanOrchestrator:
                 ev_dir.mkdir(parents=True, exist_ok=True)
                 safe_tool = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (tool or "tool"))[:40]
                 out_f = ev_dir / f"{ev_id}_{safe_tool}.txt"
-                clean_raw = redact_secrets(raw_output)
+                from app.core.output_filter import clean_tool_output
+                clean_raw = clean_tool_output(redact_secrets(raw_output), strip_flawhawk_telemetry=True)
                 out_f.write_text(clean_raw, encoding="utf-8", errors="replace")
                 file_path = str(out_f)
             except Exception:
