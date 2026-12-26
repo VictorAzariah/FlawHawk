@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.3.0 (2026-12-26)
+
+### Full Unfiltered Reports, Exploit-DB PoCs, Expanded Network Checks & 46 Containerized Tools
+- **`surface-ip-inventory` (Tool #46) & Metadata-Only Exploit-DB Engine**: Registered `surface-ip-inventory` inside `flawhawk-backend` and Tools Manager, added metadata-only `searchsploit` CLI (`-m`/`-x` refused), and auto-refreshes `files_exploits.csv` atomically on startup into `DATA_DIR/intel_cache/files_exploits.csv`.
+- **Unified Multi-Module Reports (HTML / DOCX / PDF)**: Applied the same colorful layout with SVG charts, deduplicated findings & PathPlunderer rows, complete untruncated raw tool outputs, shared progress/chunk/telemetry noise filtering (`output_filter.py`), prominent **`CMD USED`** banners, color-coded vulnerable-line highlighting (`vuln`/`warn`/`info`/`cmd`), direct HTML/DOCX/PDF export buttons across all 5 module pages (`Web`, `API`, `Network`, `Cloud`, `Red Team`), and a dedicated **Exploit-DB PoC References & Vulnerable Versions** section listing every matched PoC name, highlighted vulnerable version, and `exploit-db.com/exploits/<id>` URL (metadata only; fixed product-only cache lookup bug and DOCX XML control-byte crash).
+- **No Premature Timeouts, Per-Process Cancel & Live Telemetry**: Removed 5-minute subprocess timeouts (`timeout_sec=None` default; Nikto alone capped at 15 minutes / `-maxtime 900s`), added Redis-backed **Cancel Process** controls, and streams live Nuclei (`-stats -sj -si 3`) and Nmap (`--stats-every 5s`) progress telemetry.
+- **Upgraded Web & `MEDIUM` Defaults**: Mode 3 runs 2-step all-port Nmap (`-p- --open --min-rate 140` followed by `-sV -sC --script ...`), `PathPlunderer` `medium` executes `common.txt --wayback --wayback-filter-status 200,301,403 --param-mine --secrets --probe -k --random-agent` (auto `--force` on 3xx redirects), `urlscan.io` + Wayback Machine CDX passive archive intel with liveness checks & working-seed recovery, Wapiti default `common` profile minus forbidden modules, and `fuzz` removed from `MEDIUM` Nuclei `-etags` (keeping `dos,exploit,bruteforce,brute-force` excluded).
+- **Expanded Non-Destructive Network / AD Checks**: Dispatched `netexec` (`nxc 1.6.0` inside `worker-network`) and `enum4linux-ng` via Celery, testing SMB null session, guest login, open `READ`/`WRITE` shares & SMBv1; extended `ldapsearch` with capped anonymous base-context read (`-s base -z 5`); added safe RFC 5737 `PORT 192.0.2.1` FTP bounce detection, SMTP `EXPN`, and Rsync (`873`) anonymous module listing.
+- **All Core CLI Tools Containerized & Branding Updated**: Containerized `netexec` & `enum4linux-ng` (`worker-network`), `nikto`, `wpscan`, `feroxbuster`, `amass`, and `zap.sh` (`worker-web`), and `surface-ip-inventory` + metadata `searchsploit` (`backend`); bumped version & `46 Tools` across all packages, UI, SVGs, PNGs, animated hero GIFs (`flawhawk-hero.gif`, `flawhawk-hero-bw.gif`), and `README.md`.
+
 ## v2.2.0 (2026-12-19)
 
 ### Prowler CSPM Integration, Distributed Worker Audit & Optional Email Reports

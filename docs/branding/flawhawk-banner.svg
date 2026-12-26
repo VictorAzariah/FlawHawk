@@ -56,7 +56,7 @@
   <!-- Bottom Feature Pills -->
   <g transform="translate(384, 276)" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="600">
     <rect x="0" y="0" width="154" height="34" rx="8" fill="#0B1324" stroke="#0891B2" stroke-width="1.2"/>
-    <text x="77" y="22" text-anchor="middle" fill="#67E8F9">45 Tools</text>
+    <text x="77" y="22" text-anchor="middle" fill="#67E8F9">46 Tools</text>
 
     <rect x="168" y="0" width="198" height="34" rx="8" fill="#0B1324" stroke="#10B981" stroke-width="1.2"/>
     <text x="267" y="22" text-anchor="middle" fill="#6EE7B7">Local AI · qwen3.5:2b</text>
@@ -70,5 +70,5 @@
 
   <!-- Version Pill Top Right -->
   <rect x="1116" y="34" width="124" height="34" rx="17" fill="#0B1324" stroke="#22D3EE" stroke-width="1.4"/>
-  <text x="1178" y="56" text-anchor="middle" fill="#22D3EE" font-family="JetBrains Mono, Consolas, monospace" font-size="15" font-weight="700">v2.2.0</text>
+  <text x="1178" y="56" text-anchor="middle" fill="#22D3EE" font-family="JetBrains Mono, Consolas, monospace" font-size="15" font-weight="700">v2.3.0</text>
 </svg>
